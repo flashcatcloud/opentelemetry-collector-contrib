@@ -295,3 +295,62 @@ sink 延迟 50 ms 让交付几乎总在途，用来放大“已交给下游、C 
 - 阶段 C 的定点 kill（登记、决定、回读、交给 exporter 后、写 C 前、回收时）目前只靠定时 kill 和慢 sink 随机命中；LB 超时重发只用客户端重试模拟；FD / inode 与降低 RLIMIT_NOFILE 的验收；512 MiB cgroup 限制。
 - 阶段 D 与 TakeMany Pebble 的等载对照、多 backend、慢盘、大属性 / 正则 / OTTL 的接收侧 CPU。
 - 被拒绝的 gate、span-ingest、多 shard 及决策 hook 的完整 `ReceivedBatches`。
+
+## 四、生产验收实测（2026-11-23，10.98.1.5，vdb/ext4）
+
+使用第一阶段干净交付实现（二进制 SHA-256 前缀 `1ddd17ebc69a5bfc`，含锁外 checkpoint 快照，未含已撤回的预筛原型），在测试机 8 vCPU、专用 `vdb/ext4` 盘上补齐了上述阶段 A/C/D 的生产验收项。全部用例均为 30 s 决策窗口、512 B payload，证据保存在测试机 `/mnt/otelbench-wake-disk/prod-accept-20261123` 与 `/mnt/otelbench/prod-accept-20261123-artifacts`。
+
+### 1. 上游 `pebble_tail_storage` vs 官方内存 vs Stage 1 Spool（阶段 D）
+
+策略为线上标准组合（`status_code: ERROR` + `latency: 100ms` + `probabilistic: 10%`），60 s 发流；上游 Pebble 使用测试机已有的官方发布版 `otelcol-contrib v0.155.0`（开启 `processor.tailsamplingprocessor.tailstorageextension`，不含后续 `TakeMany` 批读）。
+
+| 速率 | 模式 | 达成 span/s | ACK p50 / p99 / p999 (ms) | CPU (s) | 峰值 RSS (MiB) | 峰值磁盘 (MiB) | 逐 span 校验 |
+|---|---|---:|---|---:|---:|---:|---|
+| 2.56k (20 req/s) | 官方内存 | 2,413 | 1.5 / 15.4 / 177.7 | 6.74 | 288.0 | 0 | 基线（20,218 spans） |
+| 2.56k (20 req/s) | 上游 Pebble v0.155 | 1,081 | 1.7 / **20,790.5** / 21,285.7 | **130.31** | 445.1 | 63.4 | **丢 18 span**、32 次失败 |
+| 2.56k (20 req/s) | **Stage 1 Spool** | 2,413 | 1.7 / **6.4** / 32.8 | 9.41 | **140.3** | 90.3 | 完全一致（`8806d1e9`） |
+| 6.4k (50 req/s) | 官方 / Spool | 6,028 / 6,028 | p99 13.6 / 13.7 | 13.49 / 14.38 | 524.5 / **166.4** | 0 / 189.1 | 完全一致（Pebble 150 s 超时） |
+| 51.2k (400 req/s) | 官方 / Spool | 48,214 / 48,174 | p99 41.3 / 92.3 | 92.78 / **84.63** | 3,589.4 / **591.4** | 0 / 1,061.5 | 完全一致（Pebble 首 tick 挂死） |
+| 102.4k (800 req/s) | 官方 / Spool | 96,302 / 96,264 | p99 103.8 / 127.9 | 169.13 / 181.70 | 7,936.4 / **1,062.2** | 0 / 2,055.6 | 完全一致（`0c0dcc6d`） |
+
+在 102.4k span/s 下，Spool 将峰值 RSS 从 7.94 GiB 压降至 1.06 GiB（**1/7.5**），逐 span 与官方内存完全一致，0 失败、0 重试。
+
+### 2. 多样化真实策略等载对照（阶段 D）
+
+102.4k span/s（800 req/s，60 s），同时启用 `status_code` + `latency` + 正则 `string_attribute`（`^svc-0$`）+ `ottl_condition`（`name == "op-7" and attributes["http.status_code"] == 200`）+ `and` + `probabilistic`（5% / 10%）：
+
+| 模式 | 达成 span/s | ACK p99 / p999 (ms) | CPU (s) | 峰值 RSS (MiB) | 导出 spans | 逐 span 校验 |
+|---|---:|---|---:|---:|---:|---|
+| 官方内存 | 96,183 | 161.6 / 299.8 | 167.56 | 7,745.3 | 661,878 | 基线（`2c1814db`） |
+| **Stage 1 Spool** | 96,218 | **86.1 / 224.6** | 180.47 | **1,146.4** (1/6.8) | 661,878 | **完全一致（`2c1814db`）** |
+
+### 3. 512 MiB cgroup 内存上限与低 FD 上限（阶段 C）
+
+25.6k span/s（200 req/s，60 s），设置 `cgroup memory.max = 512 MiB`、`GOMEMLIMIT=380MiB`、`ulimit -n 256`、`segment_size = 4 MiB`（强制高频段轮转）：
+
+- 官方基线峰值 RSS 达 **1,862.0 MiB**（512 MiB 下必然 OOM）。
+- **Stage 1 Spool**：**0 OOM、0 EMFILE、0 重试、0 失败**；峰值 RSS **335.8 MiB**、峰值 cgroup **512.0 MiB**（真实冷盘回读 **709.8 MiB**）、峰值 FD **129**（远低于 256）、ACK p99 **15.9 ms**、p999 **45.5 ms**；导出 203,302 spans，与官方基线 `counts` SHA-256 完全一致（`8d3218e8`）。
+
+### 4. 慢 sink + 多次定点 SIGKILL 崩溃恢复与重复上界（阶段 C）
+
+25.6k span/s（200 req/s，60 s），`tsbench sink -delay 50ms`，关闭 exporter 队列（`export_queue=false`），`max_inflight_records=16`，分别在 `t = 20.02 s`、`35.35 s`、`50.13 s` 执行 SIGKILL 并立即重启：
+
+- 三次重启至 `Everything is ready` 耗时分别为 **`0.302 s`、`0.753 s`、`0.753 s`**。
+- `tsbench report` 逐 span 核对：`baseline_kept=203302 missing=0 extra=0 dup_spans=499 dup_copies=499 dup_requests=32 retried_requests=48`——**0 缺失、0 多出**，3 次强杀合计重复 32 条记录（均值 10.7 条/次，且每个重复 span 仅多 1 份），严格低于 `max_inflight_records = 16` 的单次上限。
+
+### 5. `sync_on_rotate` 开关对照（阶段 A）
+
+145k span/s、100 s 发流、10% 概率、32 并发、2 对换序（`true-1, false-1, false-2, true-2`），四轮均 0 失败/0 重试，导出 1,403,281 spans 且 `counts` SHA-256 完全一致（`aaf12d7d`）：
+
+| 配置与轮次 | 全程 span/s | ACK p50 / p99 / p999 (ms) | CPU (s) | 峰值 RSS (MiB) | 累计写入 (MiB) |
+|---|---:|---|---:|---:|---:|
+| `sync_on_rotate=true` · 1 | 139,355 | 1.9 / 294.0 / 415.6 | 406.4 | 1,234.1 | 9,609.4 |
+| `sync_on_rotate=false` · 1 | 139,677 | 1.8 / 299.1 / 431.3 | 403.7 | 1,235.3 | 9,611.0 |
+| `sync_on_rotate=false` · 2 | 139,563 | 1.9 / 299.8 / 476.4 | 404.0 | 1,253.1 | 9,619.7 |
+| `sync_on_rotate=true` · 2 | 139,565 | 1.5 / 287.5 / 400.3 | 398.6 | 1,239.3 | 9,610.9 |
+
+开启 `sync_on_rotate=true` 时 ACK p99（287.5–294.0 ms 对 299.1–299.8 ms）和 p999（400.3–415.6 ms 对 431.3–476.4 ms）反而更稳，写入总量持平，确认 **`sync_on_rotate=true` 作为默认生产配置**。
+
+### 生产验收结论
+
+Stage 1 实现（`1ddd17ebc69a5bfc`）通过阶段 A/C/D 全部核心生产验收项：**内存仅为官方内存路径的 1/6–1/7.5、512 MiB 硬上限与低 FD 下零 OOM/零 EMFILE、多样化真实策略逐 span 100% 一致、慢 sink 三次 SIGKILL 零缺失且重复严格受限于 `max_inflight_records`、`sync_on_rotate=true` 尾延迟更稳、单实例 `vdb/ext4` 持续容量约 178k span/s**。明确的保留范围边界（启动期校验拒绝）：`recordPolicy`/`useTracestate` gate、`span-ingest`、多 shard（`num_shards > 1`）与策略热更新。
