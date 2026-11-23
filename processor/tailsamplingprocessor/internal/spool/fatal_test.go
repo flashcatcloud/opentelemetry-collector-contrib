@@ -206,7 +206,7 @@ func runPersistenceFault(t *testing.T, dir, fault string, workers int) {
 			s.log.w.Reset(partialWriter{s.log.f})
 		}
 		if fault == "decision-complete" {
-			s.log.w.Reset(prefixFaultWriter{s.log.f, 33 + 8})
+			s.log.w.Reset(prefixFaultWriter{s.log.f, 8 + len((&frame{kind: frameKeep}).encode(nil)) + 8})
 		}
 		if strings.HasPrefix(fault, "decision-") {
 			s.Decide(&pending, r.assocs[0].ID, true)
@@ -494,6 +494,7 @@ func TestTemporaryConsumerErrorRetries(t *testing.T) {
 	sink := &spanSink{spans: map[pcommon.SpanID]int{}}
 	next, err := consumer.NewTraces(func(ctx context.Context, td ptrace.Traces) error {
 		if attempts.Add(1) == 1 {
+			td.ResourceSpans().RemoveIf(func(ptrace.ResourceSpans) bool { return true })
 			return io.ErrClosedPipe
 		}
 		return sink.ConsumeTraces(ctx, td)
@@ -506,6 +507,9 @@ func TestTemporaryConsumerErrorRetries(t *testing.T) {
 	require.Eventually(t, func() bool { return s.Stats().Committed == 1 }, 5*time.Second, time.Millisecond)
 	require.NoError(t, s.Stop())
 	require.EqualValues(t, 2, attempts.Load())
-	require.EqualValues(t, 1, s.Stats().DeliveryFailures)
+	stats := s.Stats()
+	require.EqualValues(t, 1, stats.DeliveryFailures)
+	require.EqualValues(t, 1, stats.Delivered)
+	require.EqualValues(t, want, stats.DeliveredSpans)
 	require.Equal(t, want, sinkSpans(sink))
 }

@@ -37,25 +37,34 @@ const (
 	frameCommit = 'C'
 	// frameWatermark attaches all unsettled associations up to seq.
 	frameWatermark = 'W'
+	// frameProcessed records the admission boundary for shrink recovery.
+	// Unlike W, it does not attach future refeed fragments to a decision.
+	frameProcessed = 'P'
+	// frameAttached records the last index reached by Attach in a partial
+	// record. It does not settle any association.
+	frameAttached = 'A'
 	// frameMemo restores a decision into the late-span caches only.
 	frameMemo = 'M'
 )
 
-const walVersion = 2
+const walVersion = 3
 
 var errCorrupt = errors.New("tail spool log is corrupt")
 
 type frame struct {
-	kind    byte
-	seq     uint64
-	seg     uint32
-	off     int64
-	length  uint32
-	arrival int64
-	id      pcommon.TraceID
-	idx     uint32
-	assocs  []Assoc
-	keep    bool
+	displaced *pcommon.TraceID
+	legacy    bool
+	enter     Position
+	kind      byte
+	seq       uint64
+	seg       uint32
+	off       int64
+	length    uint32
+	arrival   int64
+	id        pcommon.TraceID
+	idx       uint32
+	assocs    []Assoc
+	keep      bool
 }
 
 func (f *frame) encode(b []byte) []byte {
@@ -78,15 +87,25 @@ func (f *frame) encode(b []byte) []byte {
 	case frameKeep, frameDrop, frameEvict:
 		b = binary.LittleEndian.AppendUint64(b, f.seq)
 		b = append(b, f.id[:]...)
+	case frameAttached:
+		b = binary.LittleEndian.AppendUint64(b, f.seq)
+		b = binary.LittleEndian.AppendUint32(b, f.idx)
 	case frameLate:
 		b = binary.LittleEndian.AppendUint64(b, f.seq)
 		b = binary.LittleEndian.AppendUint32(b, f.idx)
 		b = appendBool(b, f.keep)
-	case frameCommit, frameWatermark:
+	case frameCommit, frameWatermark, frameProcessed:
 		b = binary.LittleEndian.AppendUint64(b, f.seq)
 	case frameMemo:
 		b = append(b, f.id[:]...)
 		b = appendBool(b, f.keep)
+	}
+	if f.kind == frameKeep || f.kind == frameDrop || f.kind == frameMemo {
+		b = binary.LittleEndian.AppendUint64(b, f.enter.Seq)
+		b = binary.LittleEndian.AppendUint32(b, f.enter.Index)
+		if f.displaced != nil {
+			b = append(b, f.displaced[:]...)
+		}
 	}
 	return b
 }
@@ -99,6 +118,10 @@ func appendBool(b []byte, v bool) []byte {
 }
 
 func decodeFrame(p []byte) (frame, error) {
+	return decodeVersion(p, walVersion)
+}
+
+func decodeVersion(p []byte, version uint32) (frame, error) {
 	if len(p) == 0 {
 		return frame{}, errCorrupt
 	}
@@ -106,7 +129,9 @@ func decodeFrame(p []byte) (frame, error) {
 	r := reader{b: p[1:]}
 	switch f.kind {
 	case frameHeader:
-		if v := r.u32(); v != walVersion && r.ok() {
+		v := r.u32()
+		f.legacy = v == 2
+		if v != walVersion && !f.legacy && r.ok() {
 			return f, fmt.Errorf("tail spool log version %d is not supported", v)
 		}
 		f.seq = r.u64()
@@ -127,17 +152,33 @@ func decodeFrame(p []byte) (frame, error) {
 	case frameKeep, frameDrop, frameEvict:
 		f.seq = r.u64()
 		f.id = r.id()
+	case frameAttached:
+		if version < 3 {
+			return f, errCorrupt
+		}
+		f.seq = r.u64()
+		f.idx = r.u32()
 	case frameLate:
 		f.seq = r.u64()
 		f.idx = r.u32()
 		f.keep = r.u8() == 1
-	case frameCommit, frameWatermark:
+	case frameCommit, frameWatermark, frameProcessed:
+		if f.kind == frameProcessed && version < 3 {
+			return f, errCorrupt
+		}
 		f.seq = r.u64()
 	case frameMemo:
 		f.id = r.id()
 		f.keep = r.u8() == 1
 	default:
 		return f, fmt.Errorf("%w: unknown frame type %q", errCorrupt, f.kind)
+	}
+	if version >= 3 && (f.kind == frameKeep || f.kind == frameDrop || f.kind == frameMemo) {
+		f.enter = Position{Seq: r.u64(), Index: r.u32()}
+		if f.kind != frameMemo && len(r.b) == 16 {
+			id := r.id()
+			f.displaced = &id
+		}
 	}
 	if !r.ok() || len(r.b) != 0 {
 		return f, fmt.Errorf("%w: malformed frame %q", errCorrupt, f.kind)
@@ -214,6 +255,7 @@ func (l *logWriter) flush() error { return l.w.Flush() }
 // calls, ends the log; a checksum mismatch is reported as corruption.
 func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 	br := bufio.NewReaderSize(r, 1<<20)
+	version := uint32(walVersion)
 	var off int64
 	var hdr [8]byte
 	for {
@@ -237,9 +279,12 @@ func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 		if crc32.Checksum(payload, castagnoli) != binary.LittleEndian.Uint32(hdr[4:8]) {
 			return off, fmt.Errorf("%w: checksum mismatch at offset %d", errCorrupt, off)
 		}
-		f, err := decodeFrame(payload)
+		f, err := decodeVersion(payload, version)
 		if err != nil {
 			return off, fmt.Errorf("at offset %d: %w", off, err)
+		}
+		if f.kind == frameHeader && f.legacy {
+			version = 2
 		}
 		if err := fn(f); err != nil {
 			return off, err

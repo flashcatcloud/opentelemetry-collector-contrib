@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -50,8 +51,14 @@ func (tsp *tailSamplingSpanProcessor) startSpool() (*spool.Recovered, error) {
 		SyncOnRotate:       cfg.SyncOnRotate,
 		MaxInflightRecords: cfg.MaxInflightRecords,
 		MaxInflightBytes:   cfg.MaxInflightBytes,
+		KeepCacheKey:       cache.SpoolKey(tsp.sampledIDCache),
+		DropCacheKey:       cache.SpoolKey(tsp.nonSampledIDCache),
 		KeepMemo:           memoSize(tsp.cfg.DecisionCache.SampledCacheSize),
 		DropMemo:           memoSize(tsp.cfg.DecisionCache.NonSampledCacheSize),
+		ActiveLimit:        tsp.cfg.NumTraces,
+		BlockOnOverflow:    tsp.cfg.BlockOnOverflow,
+		KeepActive:         tsp.cfg.DecisionCache.SampledCacheSize == 0,
+		DropActive:         tsp.cfg.DecisionCache.NonSampledCacheSize == 0,
 
 		// Like the work channel of the in-memory processor, so the loop
 		// lags the acknowledged requests by as little.
@@ -143,18 +150,18 @@ func (tsp *tailSamplingSpanProcessor) processSpooledRecord(rec *spool.Record, ba
 	tsp.spool.Begin(rec)
 	for _, b := range batch {
 		b.rec = rec
-		tsp.processSpooledFragment(b, tickChan, rec.Arrival())
+		tsp.processSpooledFragment(b, tickChan, rec.Arrival(), false)
 	}
 	tsp.spool.End(rec)
 }
 
-func (tsp *tailSamplingSpanProcessor) processSpooledFragment(b traceBatch, tickChan <-chan time.Time, arrival time.Time) {
-	if _, ok := tsp.sampledIDCache.Get(b.id); ok {
+func (tsp *tailSamplingSpanProcessor) processSpooledFragment(b traceBatch, tickChan <-chan time.Time, arrival time.Time, rebuildingPending bool) {
+	if cache.HasSpoolDecision(tsp.sampledIDCache, b.id, rebuildingPending) {
 		tsp.spool.Inherit(b.rec, b.idx, true)
 		tsp.telemetry.ProcessorTailSamplingEarlyReleasesFromCacheDecision.Add(tsp.ctx, b.spanCount, attrSampledTrue)
 		return
 	}
-	if _, ok := tsp.nonSampledIDCache.Get(b.id); ok {
+	if cache.HasSpoolDecision(tsp.nonSampledIDCache, b.id, rebuildingPending) {
 		tsp.spool.Inherit(b.rec, b.idx, false)
 		tsp.telemetry.ProcessorTailSamplingEarlyReleasesFromCacheDecision.Add(tsp.ctx, b.spanCount, attrSampledFalse)
 		return
@@ -225,7 +232,6 @@ func (tsp *tailSamplingSpanProcessor) processSpooledTrace(b traceBatch, arrival 
 		actualData.Folded = nil
 		tsp.decisionBatcher.RemoveFromBatch(id, actualData.batchID)
 		tsp.spool.Attach(&actualData.spooled, b.rec, b.idx)
-		tsp.spool.Decide(&actualData.spooled, id, false)
 		tsp.releaseNotSampledTrace(id, actualData)
 		return
 	}
@@ -254,17 +260,28 @@ func (tsp *tailSamplingSpanProcessor) processSpooledTrace(b traceBatch, arrival 
 // run before new requests are processed.
 func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, tickChan <-chan time.Time) {
 	start := time.Now()
+	var active []spool.MemoEntry
 	for _, e := range recovered.Memo {
-		c, size, decision := tsp.nonSampledIDCache, tsp.cfg.DecisionCache.NonSampledCacheSize, samplingpolicy.NotSampled
+		c, size := tsp.nonSampledIDCache, tsp.cfg.DecisionCache.NonSampledCacheSize
 		if e.Keep {
-			c, size, decision = tsp.sampledIDCache, tsp.cfg.DecisionCache.SampledCacheSize, samplingpolicy.Sampled
+			c, size = tsp.sampledIDCache, tsp.cfg.DecisionCache.SampledCacheSize
 		}
 		if size > 0 {
 			c.Put(e.ID, cache.DecisionMetadata{})
 			continue
 		}
-		if _, ok := tsp.idToTrace[e.ID]; ok || uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
-			continue
+		active = append(active, e)
+	}
+	// Merge decided instances with the original fragment stream at their first
+	// admission. A record which only reached Register consumes no space yet.
+	sort.SliceStable(active, func(i, j int) bool { return active[i].Enter.Before(active[j].Enter) })
+	restoreDecision := func(e spool.MemoEntry) {
+		if uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
+			tsp.waitForSpace(tickChan)
+		}
+		decision := samplingpolicy.NotSampled
+		if e.Keep {
+			decision = samplingpolicy.Sampled
 		}
 		td := &TraceData{
 			arrivalTime:   start,
@@ -274,9 +291,7 @@ func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, t
 		}
 		tsp.idToTrace[e.ID] = td
 		tsp.tracesOnMemory.Add(1)
-		if !tsp.blockOnOverflow {
-			td.deleteElement = tsp.deleteTraceQueue.PushBack(e.ID)
-		}
+		td.deleteElement = tsp.deleteTraceQueue.PushBack(e.ID)
 	}
 
 	var fragments int
@@ -295,7 +310,20 @@ func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, t
 			continue
 		}
 		fragments += len(batch)
-		tsp.processSpooledRecord(rr.Record, batch, tickChan)
+		tsp.spool.Begin(rr.Record)
+		for _, b := range batch {
+			pos := spool.Position{Seq: rr.Record.Seq(), Index: uint32(b.idx)}
+			for len(active) > 0 && active[0].Enter.Before(pos) {
+				restoreDecision(active[0])
+				active = active[1:]
+			}
+			b.rec = rr.Record
+			tsp.processSpooledFragment(b, tickChan, rr.Record.Arrival(), b.idx < rr.ProcessedPrefix)
+		}
+		tsp.spool.End(rr.Record)
+	}
+	for _, e := range active {
+		restoreDecision(e)
 	}
 	tsp.spool.Flush()
 	tsp.logger.Info("Tail spool restored",

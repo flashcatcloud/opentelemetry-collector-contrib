@@ -140,16 +140,20 @@ func newTracesProcessor(ctx context.Context, set processor.Settings, nextConsume
 func newShardProcessor(ctx context.Context, set processor.Settings, nextConsumer consumer.Traces, cfg Config, shared shardShared) (*tailSamplingSpanProcessor, error) {
 	var err error
 	nopCache := cache.NewNopDecisionCache()
+	newCache := cache.NewLRUDecisionCache
+	if cfg.Spool != nil {
+		newCache = cache.NewSpoolLRUDecisionCache
+	}
 	sampledDecisions := nopCache
 	nonSampledDecisions := nopCache
 	if cfg.DecisionCache.SampledCacheSize > 0 {
-		sampledDecisions, err = cache.NewLRUDecisionCache(cfg.DecisionCache.SampledCacheSize)
+		sampledDecisions, err = newCache(cfg.DecisionCache.SampledCacheSize)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if cfg.DecisionCache.NonSampledCacheSize > 0 {
-		nonSampledDecisions, err = cache.NewLRUDecisionCache(cfg.DecisionCache.NonSampledCacheSize)
+		nonSampledDecisions, err = newCache(cfg.DecisionCache.NonSampledCacheSize)
 		if err != nil {
 			return nil, err
 		}
@@ -877,7 +881,6 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		c.trace.FinalDecision = samplingpolicy.Dropped
 		c.trace.PolicyName = p.name
 		if tsp.spool != nil {
-			tsp.spool.Decide(&c.trace.spooled, c.id, false)
 			c.trace.Folded = nil
 		}
 		tsp.releaseNotSampledTrace(c.id, c.trace)
@@ -899,7 +902,6 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		c.trace.FinalThreshold = threshold
 		c.trace.PolicyName = policyName
 		if tsp.spool != nil {
-			tsp.spool.Decide(&c.trace.spooled, c.id, decision == samplingpolicy.Sampled)
 			c.trace.Folded = nil
 		}
 
@@ -1390,13 +1392,7 @@ func (tsp *tailSamplingSpanProcessor) forwardSpans(ctx context.Context, td ptrac
 // additionally adds the trace ID to the cache of sampled trace IDs. If the
 // trace ID is cached, it deletes the spans from the internal map.
 func (tsp *tailSamplingSpanProcessor) releaseSampledTrace(ctx context.Context, id pcommon.TraceID, td *TraceData) {
-	for _, hook := range tsp.sampledHooks {
-		hook(ctx, id, td)
-	}
-	tsp.sampledIDCache.Put(id, cache.DecisionMetadata{
-		PolicyName: td.PolicyName,
-		Threshold:  td.FinalThreshold,
-	})
+	tsp.publishDecision(ctx, id, td, true)
 	// The spool delivers kept spans from the stored requests.
 	if tsp.spool == nil {
 		tsp.forwardSpans(ctx, td.ReceivedBatches)
@@ -1410,13 +1406,46 @@ func (tsp *tailSamplingSpanProcessor) releaseSampledTrace(ctx context.Context, i
 // releaseNotSampledTrace adds the trace ID to the cache of not sampled trace
 // IDs. If the trace ID is cached, it deletes the spans from the internal map.
 func (tsp *tailSamplingSpanProcessor) releaseNotSampledTrace(id pcommon.TraceID, td *TraceData) {
-	for _, hook := range tsp.nonSampledHooks {
-		hook(context.Background(), id, td)
-	}
-	tsp.nonSampledIDCache.Put(id, cache.DecisionMetadata{PolicyName: td.PolicyName})
+	tsp.publishDecision(context.Background(), id, td, false)
 	_, ok := tsp.nonSampledIDCache.Get(id)
 	if ok {
 		tsp.dropTrace(id, time.Now())
+	}
+}
+
+// Settle spool associations before invoking user hooks. The built-in spool
+// cache reports the actual displacement for the same WAL frame. Hooks may
+// amend metadata; ordinary and injected Get/Put caches receive it afterwards.
+func (tsp *tailSamplingSpanProcessor) publishDecision(ctx context.Context, id pcommon.TraceID, td *TraceData, keep bool) {
+	c, hooks := tsp.nonSampledIDCache, tsp.nonSampledHooks
+	if keep {
+		c, hooks = tsp.sampledIDCache, tsp.sampledHooks
+	}
+	metadata := func() cache.DecisionMetadata {
+		m := cache.DecisionMetadata{PolicyName: td.PolicyName}
+		if keep {
+			m.Threshold = td.FinalThreshold
+		}
+		return m
+	}
+	var published bool
+	var original cache.DecisionMetadata
+	if tsp.spool != nil {
+		var displaced *pcommon.TraceID
+		if tracked, ok := c.(interface {
+			PutWithEviction(pcommon.TraceID, cache.DecisionMetadata) *pcommon.TraceID
+		}); ok {
+			original = metadata()
+			displaced = tracked.PutWithEviction(id, original)
+			published = true
+		}
+		tsp.spool.DecideWithEviction(&td.spooled, id, keep, displaced)
+	}
+	for _, hook := range hooks {
+		hook(ctx, id, td)
+	}
+	if m := metadata(); !published || m != original {
+		c.Put(id, m)
 	}
 }
 

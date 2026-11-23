@@ -7,6 +7,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -393,4 +394,49 @@ func TestLargeSnapshotIsNotRewrittenOnEveryRequest(t *testing.T) {
 	require.Less(t, s.Stats().Checkpoints, uint64(10), "the threshold grows with the snapshot")
 	require.LessOrEqual(t, size, 2*snapshot)
 	require.NoError(t, s.Stop())
+}
+
+// afterRotationContext cancels at the first context check on the new segment.
+// Register holds the spool lock throughout this probe.
+type afterRotationContext struct {
+	context.Context
+	cancelled func() bool
+}
+
+func (c afterRotationContext) Err() error {
+	if c.cancelled() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func TestAdmissionBeforeAndAfterRotation(t *testing.T) {
+	cfg := faultConfig(t.TempDir(), 1)
+	cfg.SyncOnRotate = true
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	first := registerFaultRecord(t, s, 1)
+	path := segmentPath(cfg.Directory, first.seg.id+1)
+	require.NoError(t, os.Mkdir(path, 0700))
+	s.cfg.MinFreeDisk = math.MaxInt64
+	_, err = s.Register(t.Context(), []byte{2}, nil, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.Same(t, first.seg, s.active)
+	require.False(t, first.seg.needSync)
+	require.EqualValues(t, 1, s.Stats().RejectedBackpressure)
+	require.NoError(t, os.Remove(path))
+	s.cfg.MinFreeDisk = 0
+
+	ctx := afterRotationContext{Context: t.Context(), cancelled: func() bool { return first.seg != s.active }}
+	_, err = s.Register(ctx, []byte{2}, nil, time.Now(), nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	empty := s.active
+	require.EqualValues(t, 0, empty.size)
+	require.EqualValues(t, 1, s.Stats().Registered)
+	require.EqualValues(t, 1, s.Stats().RejectedExpired)
+	next := registerFaultRecord(t, s, 3)
+	require.Same(t, empty, next.seg)
+	require.Zero(t, next.off)
+	require.Equal(t, first.seq+1, next.seq)
 }

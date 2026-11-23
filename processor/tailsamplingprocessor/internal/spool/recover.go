@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,7 +145,9 @@ type Recovered struct {
 
 // RefeedRecord is a record with associations to process again.
 type RefeedRecord struct {
-	Record *Record
+	// ProcessedPrefix counts associations already visited before the restart.
+	ProcessedPrefix int
+	Record          *Record
 	// Assocs are the indexes of the associations to process again.
 	Assocs []int
 }
@@ -174,7 +178,7 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 		next:    next,
 		segs:    map[uint32]*segment{},
 		records: map[uint64]*Record{},
-		memo:    newMemo(cfg.KeepMemo, cfg.DropMemo),
+		memo:    newMemo(math.MaxInt, math.MaxInt),
 		nextSeq: 1,
 		wake:    make(chan struct{}, 1),
 		stopped: make(chan struct{}),
@@ -206,16 +210,28 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 		f.Close()
 		return nil, nil, err
 	}
+	// Select shrink victims before opening the live writer. The new snapshot
+	// publishes all membership and association changes in one rename.
+	s.reconcileRecoveredMemo()
+	s.trimActive()
+	// Apply current cache limits only after all recorded displacements and
+	// capacity evictions have been replayed.
+	s.memo.capacity = [2]int{cfg.DropMemo, cfg.KeepMemo}
+	for i, order := range s.memo.order {
+		for order.Len() > s.memo.capacity[i] {
+			s.memo.remove(order.Front().Value.(memoEntry).ID)
+		}
+	}
 	s.log = newLogWriter(f, end)
 
-	rec, err := s.finishReplay(rp.pending)
+	rec, err := s.finishReplay()
 	if err != nil {
+		s.log.f.Close()
 		for _, seg := range s.segs {
 			if seg.f != nil {
 				seg.f.Close()
 			}
 		}
-		f.Close()
 		return nil, nil, err
 	}
 	opened = true
@@ -245,6 +261,9 @@ func (rp *replay) apply(f frame) error {
 	s := rp.s
 	switch f.kind {
 	case frameHeader:
+		if f.legacy {
+			s.logger.Info("Restoring v2 tail spool decisions in decision order")
+		}
 		s.nextSeq = max(s.nextSeq, f.seq)
 	case frameRecord:
 		// The segment of a record committed later in the log may already be
@@ -262,11 +281,19 @@ func (rp *replay) apply(f frame) error {
 		s.records[r.seq] = r
 		rp.order = append(rp.order, r)
 		s.nextSeq = max(s.nextSeq, f.seq+1)
+	case frameAttached:
+		r := rp.record(f.seq)
+		if r == nil || uint64(f.idx) >= uint64(len(r.assocs)) {
+			return fmt.Errorf("%w: attached index %d in record %d", errCorrupt, f.idx, f.seq)
+		}
+		r.attachedThrough = max(r.attachedThrough, int(f.idx)+1)
+	case frameProcessed:
+		s.processed = max(s.processed, f.seq)
 	case frameWatermark:
 		rp.sweep(f.seq)
 	case frameKeep, frameDrop:
 		rp.sweep(f.seq)
-		s.memo.put(f.id, f.kind == frameKeep)
+		s.memo.replace(f.id, f.kind == frameKeep, f.enter, f.displaced)
 		rp.settle(f.id, f.kind == frameKeep)
 	case frameEvict:
 		rp.sweep(f.seq)
@@ -298,7 +325,7 @@ func (rp *replay) apply(f frame) error {
 			s.releaseLocked(r)
 		}
 	case frameMemo:
-		s.memo.put(f.id, f.keep)
+		s.memo.put(f.id, f.keep, f.enter)
 	}
 	return nil
 }
@@ -306,6 +333,7 @@ func (rp *replay) apply(f frame) error {
 // sweep attaches the unsettled associations of records up to wm.
 func (rp *replay) sweep(wm uint64) {
 	s := rp.s
+	s.processed = max(s.processed, wm)
 	if wm <= s.wm {
 		return
 	}
@@ -330,14 +358,90 @@ func (rp *replay) sweep(wm uint64) {
 	}
 }
 
+func (r *Record) processedPrefix(processed uint64) int {
+	if r.seq <= processed {
+		return len(r.assocs)
+	}
+	return r.attachedThrough
+}
+
+// Rebuild cache membership before applying the new capacity. Older logs and
+// uncached activity tables can retain multiple full IDs for one cache key.
+func (s *Spool) reconcileRecoveredMemo() {
+	for i, order := range s.memo.order {
+		key := s.cfg.cacheKey(i == side(true))
+		if key == nil {
+			continue
+		}
+		seen := make(map[uint64]bool)
+		for e := order.Back(); e != nil; {
+			prev := e.Prev()
+			id := e.Value.(memoEntry).ID
+			k := key(id)
+			if seen[k] {
+				s.memo.remove(id)
+			} else {
+				seen[k] = true
+			}
+			e = prev
+		}
+	}
+	// A still-open fragment already attached before the crash is evidence
+	// that its full ID missed the online caches, even above the W watermark.
+	for _, r := range s.records {
+		for i, a := range r.assocs[:r.processedPrefix(s.processed)] {
+			if r.state[i] == unsettled || r.state[i] == pending {
+				s.memo.remove(a.ID)
+			}
+		}
+	}
+}
+
+// trimActive applies a smaller activity limit to the replayable instances.
+// A registered request beyond the processed boundary will enter during
+// refeed. Its associations must remain open even if they reuse a victim ID.
+func (s *Spool) trimActive() {
+	if s.cfg.ActiveLimit == 0 || s.cfg.BlockOnOverflow {
+		return
+	}
+	decisions := s.memo.entries()
+	var candidates []memoEntry
+	for _, e := range decisions {
+		if (e.Keep && s.cfg.KeepActive) || (!e.Keep && s.cfg.DropActive) {
+			candidates = append(candidates, e)
+		}
+	}
+	pendingIDs := make(map[pcommon.TraceID]bool)
+	records := s.sortedRecordsLocked()
+	for _, r := range records {
+		for i, a := range r.assocs[:r.processedPrefix(s.processed)] {
+			if r.state[i] == kept || r.state[i] == dropped || pendingIDs[a.ID] || s.memo.byID[a.ID] != nil {
+				continue
+			}
+			pendingIDs[a.ID] = true
+			candidates = append(candidates, memoEntry{ID: a.ID, Enter: Position{r.seq, uint32(i)}})
+		}
+	}
+	if uint64(len(candidates)) > s.cfg.ActiveLimit {
+		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Enter.Before(candidates[j].Enter) })
+		victims := make(map[pcommon.TraceID]bool)
+		for _, e := range candidates[:uint64(len(candidates))-s.cfg.ActiveLimit] {
+			s.memo.remove(e.ID)
+			victims[e.ID] = true
+		}
+		for _, r := range records {
+			for i, a := range r.assocs[:r.processedPrefix(s.processed)] {
+				if victims[a.ID] {
+					s.settleLocked(r, i, false)
+				}
+			}
+		}
+	}
+}
+
 // finishReplay reopens segments, removes unreferenced files, and prepares
 // the records that must be processed again.
-func (s *Spool) finishReplay(instances map[pcommon.TraceID]*Pending) (*Recovered, error) {
-	// A trace with associations attached after its last logged decision was
-	// a new instance at runtime, so its old decision was no longer cached.
-	for id := range instances {
-		s.memo.remove(id)
-	}
+func (s *Spool) finishReplay() (*Recovered, error) {
 	s.pendingTraces = 0
 	s.stats.Committed = 0
 
@@ -384,7 +488,7 @@ func (s *Spool) finishReplay(instances map[pcommon.TraceID]*Pending) (*Recovered
 			}
 		}
 		if len(open) > 0 {
-			rec.Refeed = append(rec.Refeed, RefeedRecord{Record: r, Assocs: open})
+			rec.Refeed = append(rec.Refeed, RefeedRecord{Record: r, Assocs: open, ProcessedPrefix: r.processedPrefix(s.processed)})
 		}
 	}
 	// Records to refeed count as unprocessed again.
@@ -393,6 +497,7 @@ func (s *Spool) finishReplay(instances map[pcommon.TraceID]*Pending) (*Recovered
 		s.wm = rec.Refeed[0].Record.seq - 1
 	}
 
+	var obsolete []string
 	var maxID uint32
 	entries, err := os.ReadDir(filepath.Join(s.cfg.Directory, "segments"))
 	if err != nil {
@@ -411,9 +516,7 @@ func (s *Spool) finishReplay(instances map[pcommon.TraceID]*Pending) (*Recovered
 		if _, ok := s.segs[uint32(id)]; ok {
 			continue
 		}
-		if err := os.Remove(filepath.Join(s.cfg.Directory, "segments", e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+		obsolete = append(obsolete, filepath.Join(s.cfg.Directory, "segments", e.Name()))
 	}
 	for id := range s.segs {
 		maxID = max(maxID, id)
@@ -428,7 +531,15 @@ func (s *Spool) finishReplay(instances map[pcommon.TraceID]*Pending) (*Recovered
 	if err != nil {
 		return nil, err
 	}
-	return rec, s.installLocked(w, tmp, w.size)
+	if err := s.installLocked(w, tmp, w.size); err != nil {
+		return nil, err
+	}
+	for _, path := range obsolete {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return rec, nil
 }
 
 // maybeCheckpointLocked starts a checkpoint once the log has grown well past
@@ -441,20 +552,20 @@ func (s *Spool) maybeCheckpointLocked() {
 	if s.log.size <= max(s.cfg.CheckpointBytes, 2*s.lastSnapshot) {
 		return
 	}
-	frames := s.snapshotLocked()
+	snapshot := s.snapshotLocked()
 	s.checkpointing = true
 	s.log.tail = make([]byte, 0, 64<<10)
 	s.background.Add(1)
-	go s.checkpoint(frames)
+	go s.checkpoint(snapshot)
 }
 
 // checkpoint writes the snapshot outside the lock while the current log
 // keeps receiving frames and a copy of them, then appends the copy to the
 // snapshot and atomically replaces the log with it.
-func (s *Spool) checkpoint(frames []frame) {
+func (s *Spool) checkpoint(cut checkpointSnapshot) {
 	defer s.background.Done()
 	tmp := logPath(s.cfg.Directory) + ".tmp"
-	w, err := writeSnapshot(tmp, frames)
+	w, err := writeSnapshot(tmp, cut)
 	if s.snapshotWritten != nil {
 		s.snapshotWritten(w)
 	}
@@ -501,44 +612,87 @@ func (s *Spool) installLocked(w *logWriter, tmp string, snapshot int64) error {
 	return nil
 }
 
-// snapshotLocked returns the frames that rebuild the live state.
-func (s *Spool) snapshotLocked() []frame {
-	recs := s.sortedRecordsLocked()
-	memo := s.memo.entries()
-	frames := make([]frame, 0, 2+2*len(recs)+len(memo))
-	frames = append(frames, frame{kind: frameHeader, seq: s.nextSeq})
-	for _, r := range recs {
-		frames = append(frames, frame{kind: frameRecord, seq: r.seq, seg: r.seg.id, off: r.off, length: r.length, arrival: r.arrival, assocs: r.assocs})
+// checkpointRecord captures one record at the cut. Associations are immutable
+// after registration or replay. Only the per-association decisions can change.
+type checkpointRecord struct {
+	seq             uint64
+	off             int64
+	length, segment uint32
+	arrival         int64
+	assocs          []Assoc
+	state           []assocState
+	attachedThrough int
+}
+
+type checkpointSnapshot struct {
+	nextSeq, watermark, processed uint64
+	records                       []checkpointRecord
+	memo                          []memoEntry
+}
+
+// snapshotLocked takes a consistent cut before the caller starts capturing
+// the WAL tail. The writer needs no pointers to live records or segments.
+func (s *Spool) snapshotLocked() checkpointSnapshot {
+	cut := checkpointSnapshot{
+		nextSeq: s.nextSeq, watermark: s.wm, processed: s.processed,
+		records: make([]checkpointRecord, 0, len(s.records)), memo: s.memo.entries(),
 	}
-	for _, r := range recs {
+	for _, r := range s.records {
+		cut.records = append(cut.records, checkpointRecord{
+			seq: r.seq, segment: r.seg.id, off: r.off, length: r.length, arrival: r.arrival,
+			assocs: r.assocs, state: slices.Clone(r.state), attachedThrough: r.attachedThrough,
+		})
+	}
+	return cut
+}
+
+func (cut checkpointSnapshot) writeTo(w *logWriter) error {
+	sort.Slice(cut.records, func(i, j int) bool { return cut.records[i].seq < cut.records[j].seq })
+	if err := w.append(&frame{kind: frameHeader, seq: cut.nextSeq}); err != nil {
+		return err
+	}
+	for _, r := range cut.records {
+		if err := w.append(&frame{kind: frameRecord, seq: r.seq, seg: r.segment, off: r.off, length: r.length, arrival: r.arrival, assocs: r.assocs}); err != nil {
+			return err
+		}
+	}
+	for _, r := range cut.records {
+		if r.seq > max(cut.watermark, cut.processed) && r.attachedThrough > 0 {
+			if err := w.append(&frame{kind: frameAttached, seq: r.seq, idx: uint32(r.attachedThrough - 1)}); err != nil {
+				return err
+			}
+		}
 		for i, st := range r.state {
 			if st == kept || st == dropped {
-				frames = append(frames, frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: st == kept})
+				if err := w.append(&frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: st == kept}); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	frames = append(frames, frame{kind: frameWatermark, seq: s.wm})
-	for _, e := range memo {
-		frames = append(frames, frame{kind: frameMemo, id: e.ID, keep: e.Keep})
+	if err := w.append(&frame{kind: frameWatermark, seq: cut.watermark}); err != nil {
+		return err
 	}
-	return frames
+	if cut.processed > cut.watermark {
+		if err := w.append(&frame{kind: frameProcessed, seq: cut.processed}); err != nil {
+			return err
+		}
+	}
+	for _, e := range cut.memo {
+		if err := w.append(&frame{kind: frameMemo, id: e.ID, keep: e.Keep, enter: e.Enter}); err != nil {
+			return err
+		}
+	}
+	return w.flush()
 }
 
-func writeSnapshot(path string, frames []frame) (*logWriter, error) {
+func writeSnapshot(path string, cut checkpointSnapshot) (*logWriter, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o640)
 	if err != nil {
 		return nil, err
 	}
 	w := newLogWriter(f, 0)
-	for i := range frames {
-		if err = w.append(&frames[i]); err != nil {
-			break
-		}
-	}
-	if err == nil {
-		err = w.flush()
-	}
-	if err != nil {
+	if err := cut.writeTo(w); err != nil {
 		f.Close()
 		return nil, err
 	}

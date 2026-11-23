@@ -46,6 +46,12 @@ type Config struct {
 	// a restart.
 	KeepMemo int
 	DropMemo int
+	// Non-nil key functions identify sides using a tracked built-in cache.
+	KeepCacheKey, DropCacheKey func(pcommon.TraceID) uint64
+	// ActiveLimit bounds uncached decisions together with pending instances.
+	ActiveLimit            uint64
+	KeepActive, DropActive bool
+	BlockOnOverflow        bool
 
 	// MaxUnprocessed makes Register wait, before writing anything, while
 	// that many records wait for the processor. Zero means no limit.
@@ -60,6 +66,13 @@ type Config struct {
 	// again, with a growing delay, before it is released with its spans
 	// dropped. A record that does not decode is released at once.
 	ReadRetries int
+}
+
+func (cfg Config) cacheKey(keep bool) func(pcommon.TraceID) uint64 {
+	if keep {
+		return cfg.KeepCacheKey
+	}
+	return cfg.DropCacheKey
 }
 
 // ErrBackpressure is returned by Register while the disk is short of free
@@ -87,17 +100,18 @@ type Assoc struct {
 
 // Record is a registered request.
 type Record struct {
-	seq          uint64
-	seg          *segment
-	off          int64
-	length       uint32
-	arrival      int64
-	assocs       []Assoc
-	state        []assocState
-	open         int
-	keeps        int
-	done         bool
-	readFailures int
+	attachedThrough int // exclusive association index reached by the sampler
+	seq             uint64
+	seg             *segment
+	off             int64
+	length          uint32
+	arrival         int64
+	assocs          []Assoc
+	state           []assocState
+	open            int
+	keeps           int
+	done            bool
+	readFailures    int
 	// payload is what the processor passed to Register, kept until the
 	// record is processed.
 	payload any
@@ -106,7 +120,8 @@ type Record struct {
 // Seq returns the record's sequence number.
 func (r *Record) Seq() uint64 { return r.seq }
 
-// Assocs returns the record's associations.
+// Assocs returns the record's read-only associations. Checkpoints may read
+// this slice concurrently.
 func (r *Record) Assocs() []Assoc { return r.assocs }
 
 // Arrival returns when the request was registered.
@@ -141,6 +156,8 @@ type Spool struct {
 	records map[uint64]*Record
 	nextSeq uint64
 	wm      uint64
+	// processed also includes the historical prefix still being rebuilt after Open.
+	processed uint64
 	// pendingTraces counts the instances holding associations.
 	pendingTraces int
 	memo          *memo
@@ -230,7 +247,8 @@ func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 //
 // The bytes are written outside the lock into space reserved for them, so
 // the processor is not held up by the write. Records are numbered once
-// written, in the order they are registered in the log.
+// written, in the order they are registered in the log. On success the spool
+// retains assocs; the caller must not modify its elements.
 func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
 	if err := s.waitForRoom(ctx); err != nil {
 		return nil, err
@@ -301,13 +319,16 @@ func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, er
 	if s.stopping {
 		return nil, 0, errStopped
 	}
+	if err := s.admitLocked(ctx); err != nil {
+		return nil, 0, err
+	}
 	if s.active.size > 0 && s.active.size+n > s.cfg.SegmentBytes {
 		if err := s.rotate(); err != nil {
 			s.fatalLocked("rotate segment", segmentPath(s.cfg.Directory, s.active.id+1), err)
 		}
-	}
-	if err := s.admitLocked(ctx); err != nil {
-		return nil, 0, err
+		if err := s.checkDeadlineLocked(ctx); err != nil {
+			return nil, 0, err
+		}
 	}
 	seg := s.active
 	off := seg.size
@@ -354,6 +375,17 @@ func (s *Spool) freeRoomLocked() {
 // admitLocked refuses a request that expired or finds the disk short of
 // space, before anything is written.
 func (s *Spool) admitLocked(ctx context.Context) error {
+	if err := s.checkDeadlineLocked(ctx); err != nil {
+		return err
+	}
+	if s.cfg.MinFreeDisk > 0 && s.freeDiskLocked() < s.cfg.MinFreeDisk {
+		s.stats.RejectedBackpressure++
+		return fmt.Errorf("%w: free disk space", ErrBackpressure)
+	}
+	return nil
+}
+
+func (s *Spool) checkDeadlineLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		s.stats.RejectedExpired++
 		return err
@@ -361,10 +393,6 @@ func (s *Spool) admitLocked(ctx context.Context) error {
 	if d, ok := ctx.Deadline(); ok && time.Until(d) < s.cfg.MinDeadlineRemaining {
 		s.stats.RejectedExpired++
 		return fmt.Errorf("%w: less than %v left", context.DeadlineExceeded, s.cfg.MinDeadlineRemaining)
-	}
-	if s.cfg.MinFreeDisk > 0 && s.freeDiskLocked() < s.cfg.MinFreeDisk {
-		s.stats.RejectedBackpressure++
-		return fmt.Errorf("%w: free disk space", ErrBackpressure)
 	}
 	return nil
 }
@@ -421,6 +449,10 @@ func (s *Spool) Attach(p *Pending, r *Record, i int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.attachLocked(p, r, i)
+	if s.cfg.ActiveLimit > 0 && r.seq > s.processed && i >= r.attachedThrough {
+		r.attachedThrough = i + 1
+		s.appendLocked(&frame{kind: frameAttached, seq: r.seq, idx: uint32(i)})
+	}
 }
 
 func (s *Spool) attachLocked(p *Pending, r *Record, i int) {
@@ -448,15 +480,37 @@ func (s *Spool) Inherit(r *Record, i int, keep bool) {
 
 // Decide settles every association of the trace's pending instance p.
 func (s *Spool) Decide(p *Pending, id pcommon.TraceID, keep bool) {
+	s.DecideWithEviction(p, id, keep, nil)
+}
+
+// DecideWithEviction records the decision and cache replacement in one frame.
+func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, displaced *pcommon.TraceID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(p.refs) == 0 {
+		return
+	}
 	kind := byte(frameDrop)
 	if keep {
 		kind = frameKeep
 	}
 	s.logBeyondWatermarkLocked(p, keep)
-	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id})
-	s.memo.put(id, keep)
+	first := p.refs[0]
+	enter := Position{first.rec.seq, uint32(first.idx)}
+	// Get/Put-only caches use FIFO in the WAL mirror. Persist that victim
+	// too: the next Open may use a different cache capacity.
+	if displaced == nil && s.cfg.cacheKey(keep) == nil {
+		idx := side(keep)
+		order := s.memo.order[idx]
+		existing := s.memo.byID[id]
+		grows := existing == nil || existing.Value.(memoEntry).Keep != keep
+		if grows && s.memo.capacity[idx] > 0 && order.Len() >= s.memo.capacity[idx] {
+			victim := order.Front().Value.(memoEntry).ID
+			displaced = &victim
+		}
+	}
+	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id, enter: enter, displaced: displaced})
+	s.memo.replace(id, keep, enter, displaced)
 	s.settlePendingLocked(p, keep)
 }
 
@@ -513,6 +567,11 @@ func (s *Spool) End(r *Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.wm = max(s.wm, r.seq)
+	if s.cfg.ActiveLimit > 0 && r.open > 0 && r.seq > s.processed {
+		// A complete T alone is not proof that this request entered the table.
+		s.appendLocked(&frame{kind: frameProcessed, seq: r.seq})
+		s.processed = r.seq
+	}
 }
 
 // Flush writes buffered log frames to the file.
@@ -610,10 +669,22 @@ type memo struct {
 	next     uint64
 }
 
+// Position identifies the fragment which first entered the active table.
+// Legacy decisions have a zero position and retain decision order.
+type Position struct {
+	Seq   uint64
+	Index uint32
+}
+
+func (p Position) Before(q Position) bool {
+	return p.Seq < q.Seq || p.Seq == q.Seq && p.Index < q.Index
+}
+
 type memoEntry struct {
-	ID   pcommon.TraceID
-	Keep bool
-	seq  uint64
+	Enter Position
+	ID    pcommon.TraceID
+	Keep  bool
+	seq   uint64
 }
 
 func side(keep bool) int {
@@ -631,7 +702,14 @@ func newMemo(keepCapacity, dropCapacity int) *memo {
 	}
 }
 
-func (m *memo) put(id pcommon.TraceID, keep bool) {
+func (m *memo) replace(id pcommon.TraceID, keep bool, enter Position, displaced *pcommon.TraceID) {
+	if displaced != nil {
+		m.remove(*displaced)
+	}
+	m.put(id, keep, enter)
+}
+
+func (m *memo) put(id pcommon.TraceID, keep bool, enter Position) {
 	m.remove(id)
 	i := side(keep)
 	if m.capacity[i] <= 0 {
@@ -639,7 +717,7 @@ func (m *memo) put(id pcommon.TraceID, keep bool) {
 	}
 	order := m.order[i]
 	m.next++
-	m.byID[id] = order.PushBack(memoEntry{ID: id, Keep: keep, seq: m.next})
+	m.byID[id] = order.PushBack(memoEntry{ID: id, Keep: keep, seq: m.next, Enter: enter})
 	for order.Len() > m.capacity[i] {
 		front := order.Front()
 		delete(m.byID, front.Value.(memoEntry).ID)

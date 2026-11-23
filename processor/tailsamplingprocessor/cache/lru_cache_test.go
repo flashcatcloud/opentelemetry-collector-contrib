@@ -105,3 +105,24 @@ func traceIDFromHex(idStr string) (pcommon.TraceID, error) {
 	_, err := hex.Decode(id[:], []byte(idStr))
 	return id, err
 }
+
+func TestSpoolLRUReportsDisplacedRepresentative(t *testing.T) {
+	c, err := NewSpoolLRUDecisionCache(2)
+	require.NoError(t, err)
+	tracked := c.(*spoolLRU)
+	a := pcommon.TraceID{15: 1}
+	alias := pcommon.TraceID{0: 9, 15: 1}
+	b := pcommon.TraceID{15: 2}
+	d := pcommon.TraceID{15: 3}
+	e := pcommon.TraceID{15: 4}
+	require.Nil(t, tracked.PutWithEviction(a, DecisionMetadata{}))
+	require.Nil(t, tracked.PutWithEviction(b, DecisionMetadata{}))
+	require.Equal(t, &a, tracked.PutWithEviction(alias, DecisionMetadata{PolicyName: "alias"}))
+	got, ok := c.Get(a)
+	require.True(t, ok)
+	require.Equal(t, "alias", got.PolicyName)
+	require.Equal(t, &b, tracked.PutWithEviction(d, DecisionMetadata{}))
+	require.Equal(t, &alias, tracked.PutWithEviction(e, DecisionMetadata{}))
+	_, ok = c.Get(a)
+	require.False(t, ok)
+}

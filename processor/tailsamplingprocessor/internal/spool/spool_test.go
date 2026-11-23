@@ -4,6 +4,7 @@
 package spool
 
 import (
+	"bytes"
 	"context"
 	"math/rand/v2"
 	"os"
@@ -390,6 +391,7 @@ func TestSpoolIgnoresTornTail(t *testing.T) {
 	dir := t.TempDir()
 	sink := &spanSink{spans: map[pcommon.SpanID]int{}}
 	cfg := testConfig(dir)
+	cfg.ActiveLimit = 2
 	cfg.CheckpointBytes = 0
 	s, _, err := Open(cfg, zap.NewNop(), sink)
 	require.NoError(t, err)
@@ -416,6 +418,14 @@ func TestSpoolIgnoresTornTail(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.Refeed, 1)
 	require.Equal(t, rec.Seq(), got.Refeed[0].Record.Seq())
+	require.Equal(t, 1, got.Refeed[0].ProcessedPrefix)
+	// Open installed a checkpoint. A second crash before refeed must retain
+	// the same boundary, including any untouched suffix of the request.
+	crash(s)
+	s, got, err = Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	require.Len(t, got.Refeed, 1)
+	require.Equal(t, 1, got.Refeed[0].ProcessedPrefix)
 	s.Start()
 	require.Len(t, got.Refeed[0].Assocs, len(ids))
 	var p Pending
@@ -440,6 +450,7 @@ func TestFrameRoundTrip(t *testing.T) {
 		{kind: frameLate, seq: 4, idx: 2, keep: true},
 		{kind: frameCommit, seq: 11},
 		{kind: frameWatermark, seq: 12},
+		{kind: frameAttached, seq: 13, idx: 1},
 		{kind: frameMemo, id: pcommon.TraceID{5}, keep: true},
 	}
 	for _, f := range frames {
@@ -450,4 +461,171 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 	_, err := decodeFrame([]byte{frameKeep, 1, 2})
 	require.ErrorIs(t, err, errCorrupt)
+}
+
+func TestCheckpointTailPublishesWholeCacheReplacement(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.DropMemo = 2
+	cfg.CheckpointBytes = 0
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	decide := func(name byte, victim *pcommon.TraceID) {
+		r := registerFaultRecord(t, s, name)
+		var p Pending
+		s.Begin(r)
+		s.Attach(&p, r, 0)
+		s.End(r)
+		s.DecideWithEviction(&p, r.assocs[0].ID, false, victim)
+	}
+	decide('A', nil)
+	decide('B', nil)
+	written, release := make(chan struct{}), make(chan struct{})
+	s.snapshotWritten = func(*logWriter) { close(written); <-release }
+	s.cfg.CheckpointBytes = 1
+	s.Flush()
+	<-written
+	victim := pcommon.TraceID{'B'}
+	decide('C', &victim)
+	close(release)
+	s.background.Wait()
+	require.NoError(t, s.Stop())
+	data, err := os.ReadFile(logPath(cfg.Directory))
+	require.NoError(t, err)
+	var offset, start, end int
+	_, err = readLog(bytes.NewReader(data), func(f frame) error {
+		size := 8 + len(f.encode(nil))
+		if f.kind == frameDrop && f.id == (pcommon.TraceID{'C'}) {
+			require.Equal(t, &victim, f.displaced)
+			start, end = offset, offset+size
+		}
+		offset += size
+		return nil
+	})
+	require.NoError(t, err)
+	require.Positive(t, start)
+	src := os.DirFS(cfg.Directory)
+	for _, tc := range []struct {
+		cut  int
+		want string
+	}{{start, "AB"}, {end - 1, "AB"}, {end, "AC"}, {len(data), "AC"}} {
+		cfg.Directory = t.TempDir()
+		require.NoError(t, os.CopyFS(cfg.Directory, src))
+		require.NoError(t, os.Truncate(logPath(cfg.Directory), int64(tc.cut)))
+		reopened, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+		require.NoError(t, err)
+		var members []byte
+		for _, e := range rec.Memo {
+			members = append(members, e.ID[0])
+		}
+		require.Equal(t, tc.want, string(members))
+		require.NoError(t, reopened.Stop())
+	}
+}
+
+func TestShrinkPendingRecordsAtSnapshotRename(t *testing.T) {
+	cfg := faultConfig(t.TempDir(), 1)
+	cfg.ActiveLimit = 2
+	cfg.KeepActive = true
+	cfg.DropActive = true
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	for _, id := range []byte{'U', 'Q'} {
+		r := registerFaultRecord(t, s, id)
+		var p Pending
+		s.Begin(r)
+		s.Attach(&p, r, 0)
+		s.End(r)
+	}
+	require.NoError(t, s.Stop())
+	live := logPath(cfg.Directory)
+	old, err := os.ReadFile(live)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(live+".tmp", 0700))
+	cfg.ActiveLimit = 1
+	_, _, err = Open(cfg, zap.NewNop(), &spanSink{})
+	require.Error(t, err)
+	after, err := os.ReadFile(live)
+	require.NoError(t, err)
+	require.Equal(t, old, after)
+	require.NoError(t, os.Remove(live+".tmp"))
+	for _, tc := range []struct {
+		limit uint64
+		want  string
+	}{{2, "UQ"}, {1, "Q"}, {2, "Q"}} {
+		cfg.ActiveLimit = tc.limit
+		sp, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+		require.NoError(t, err)
+		var ids []byte
+		for _, rr := range rec.Refeed {
+			for _, i := range rr.Assocs {
+				ids = append(ids, rr.Record.Assocs()[i].ID[0])
+			}
+		}
+		require.Equal(t, tc.want, string(ids))
+		// Abandon the process immediately after Open, before processor refeed.
+		crash(sp)
+	}
+}
+
+func TestEnableSmallerCacheAfterLoggedEviction(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.ActiveLimit = 3
+	cfg.DropActive = true
+	cfg.DropMemo = 3
+	cfg.CheckpointBytes = 0
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	var instances [3]Pending
+	for _, idx := range []int{2, 0, 1} {
+		r := registerFaultRecord(t, s, byte('A'+idx))
+		s.Begin(r)
+		s.Attach(&instances[idx], r, 0)
+		s.End(r)
+	}
+	for idx := range instances {
+		s.Decide(&instances[idx], pcommon.TraceID{byte('A' + idx)}, false)
+	}
+	s.Evict(&instances[2], pcommon.TraceID{'C'})
+	require.NoError(t, s.Stop())
+	cfg.DropActive = false
+	cfg.DropMemo = 2
+	sp, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	require.NoError(t, sp.Stop())
+	var got []byte
+	for _, e := range rec.Memo {
+		got = append(got, e.ID[0])
+	}
+	require.Equal(t, "AB", string(got))
+}
+
+// A decision can move to the other FIFO side after a custom cache forgets
+// it. Writing that decision displaces the target side's oldest member.
+func TestFIFOReplacementAcrossSides(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.KeepMemo, cfg.DropMemo = 1, 2
+	cfg.CheckpointBytes = 0
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	for _, d := range []struct {
+		id   byte
+		keep bool
+	}{{'A', false}, {'B', false}, {'C', true}, {'C', false}} {
+		r := registerFaultRecord(t, s, d.id)
+		var p Pending
+		s.Begin(r)
+		s.Attach(&p, r, 0)
+		s.End(r)
+		s.Decide(&p, r.assocs[0].ID, d.keep)
+	}
+	require.NoError(t, s.Stop())
+	cfg.DropMemo = 3
+	s, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	require.NoError(t, s.Stop())
+	var got []byte
+	for _, e := range rec.Memo {
+		got = append(got, e.ID[0])
+	}
+	require.Equal(t, "BC", string(got))
 }
