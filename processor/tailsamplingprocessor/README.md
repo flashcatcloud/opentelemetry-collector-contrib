@@ -119,6 +119,19 @@ processors:
 | `min_deadline_remaining` | `0s` | Minimum time remaining on an incoming request's deadline at registration, for example `100ms`. Zero permits any unexpired deadline. | Set a margin when clients frequently time out just before receiving an ACK and resend the request. A larger margin rejects more short-deadline requests before registration. |
 | `read_retries` | 0 | Additional attempts to read a stored record after an I/O error. After exhaustion the record is dropped. Undecodable records are dropped immediately. Downstream delivery errors are retried separately. | Set a small positive count if storage occasionally returns transient read errors. More retries give the storage time to recover but can prolong replay and shutdown. |
 
+### `sync_on_rotate`: `false` vs `true`
+
+| Aspect | `sync_on_rotate: false` (default) | `sync_on_rotate: true` |
+| --- | --- | --- |
+| Flush behavior | Leaves writes in the OS page cache for asynchronous kernel writeback; does not call `fsync`. | Runs `fsync` on the sealed old segment in a background goroutine once all in-flight writes assigned to it have been handed to the OS. |
+| Collector crash / OOM / restart | Recoverable (OS page cache survives process exit). | Recoverable. |
+| Host power loss / kernel panic | Sealed segment data not yet flushed by the kernel may be lost. | Significantly reduces data loss risk for sealed segments (the active segment and any in-progress background `fsync` are still not power-loss durable). |
+| Client ACK latency | No extra blocking. | Does not block new writes to the new segment, but on slow disks background `fsync` can contend for I/O bandwidth. |
+| Disk I/O & segment reclamation | Lower disk I/O; sealed segments are deleted immediately once unreferenced. | Triggers a full-segment `fsync` on every rotation; sealed segments wait for `fsync` to finish before deletion. |
+
+- **Recommended default (`false`)**: Best when the goal is lower memory usage and same-host recovery after Collector crashes/restarts, especially on network/cloud disks or under high ingest throughput.
+- **When to enable (`true`)**: Use when you also want to reduce the risk of losing sealed segments on sudden host power loss and the storage has ample IOPS (for example, local NVMe SSD).
+
 Use `trace-complete` with one shard and a directory dedicated to this processor. Omit `tail_storage`. If `block_on_overflow` is enabled, both decision caches need positive capacities. The `recordpolicy` and `usetracestate` feature gates are incompatible with spool mode. Startup also checks whether a policy can be evaluated incrementally. For example, it rejects OTTL conditions that call `Now()` because their result can change between span arrival and the sampling decision.
 
 To acknowledge upstream requests after registration, keep processors ahead of the spool synchronous. A buffering stage such as `batch` can acknowledge earlier. On delivery, the spool commits a kept record when the next consumer returns success. With an asynchronous exporter queue, successful enqueue completes that handoff. With synchronous export, downstream errors reach the spool and repeated permanent rejections can occupy all delivery workers. After a process restart, recorded decisions are replayed and pending traces use the current policies. Recovery assumes the local files survive the process exit; per-request ACKs carry no power-loss durability guarantee.
