@@ -1,3 +1,6 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
 // Command otelcol-tailspool is a collector with the components needed to
 // compare the in-memory tail sampling processor with its spool mode.
 package main

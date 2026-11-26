@@ -72,6 +72,24 @@ func (cfg *Config) validateSpool() error {
 	if cfg.TailStorageID != nil {
 		return errors.New("spool cannot be combined with tail_storage")
 	}
+	if cfg.Spool.SegmentSize < 0 {
+		return errors.New("spool.segment_size must not be negative")
+	}
+	if cfg.Spool.CheckpointSize < 0 {
+		return errors.New("spool.checkpoint_size must not be negative")
+	}
+	if cfg.Spool.MaxInflightRecords < 0 {
+		return errors.New("spool.max_inflight_records must not be negative")
+	}
+	if cfg.Spool.MaxInflightBytes < 0 {
+		return errors.New("spool.max_inflight_bytes must not be negative")
+	}
+	if cfg.Spool.MinFreeDisk < 0 {
+		return errors.New("spool.min_free_disk must not be negative")
+	}
+	if cfg.Spool.MinDeadlineRemaining < 0 {
+		return errors.New("spool.min_deadline_remaining must not be negative")
+	}
 	if cfg.Spool.ReadRetries < 0 {
 		return errors.New("spool.read_retries must not be negative")
 	}

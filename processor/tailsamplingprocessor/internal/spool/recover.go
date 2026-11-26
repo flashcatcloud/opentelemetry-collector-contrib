@@ -4,6 +4,7 @@
 package spool // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/spool"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -67,11 +68,16 @@ func (s *Spool) openSegmentLocked(id uint32) (*segment, error) {
 
 func (s *Spool) rotate() error {
 	old := s.active
+	if old.id == math.MaxUint32 {
+		return errors.New("tail spool segment id overflow")
+	}
 	seg, err := s.openSegmentLocked(old.id + 1)
 	if err != nil {
 		return err
 	}
 	if seg.size != 0 {
+		delete(s.segs, seg.id)
+		_ = seg.f.Close()
 		return fmt.Errorf("segment %d already has data", seg.id)
 	}
 	s.active = seg
@@ -127,8 +133,10 @@ func (s *Spool) removeSegmentLocked(seg *segment) {
 		}
 	}
 	delete(s.segs, seg.id)
-	seg.f.Close()
-	if err := os.Remove(segmentPath(s.cfg.Directory, seg.id)); err != nil {
+	if seg.f != nil {
+		seg.f.Close()
+	}
+	if err := os.Remove(segmentPath(s.cfg.Directory, seg.id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.logger.Warn("Failed to remove tail spool segment", zap.Uint32("segment", seg.id), zap.Error(err))
 	}
 }
@@ -161,31 +169,43 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 	if err := ensureDir(cfg.Directory); err != nil {
 		return nil, nil, err
 	}
+	if cfg.MinFreeDisk > 0 {
+		if _, err := freeDiskSpace(cfg.Directory); err != nil {
+			return nil, nil, fmt.Errorf("check free disk space for tail spool: %w", err)
+		}
+	}
 	lock, err := lockDir(cfg.Directory)
 	if err != nil {
 		return nil, nil, err
 	}
 	opened := false
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	defer func() {
 		if !opened {
-			lock.Close()
+			stopCancel()
+			if lock != nil {
+				lock.Close()
+			}
 		}
 	}()
 	s := &Spool{
-		lock:    lock,
-		cfg:     cfg,
-		logger:  logger,
-		next:    next,
-		segs:    map[uint32]*segment{},
-		records: map[uint64]*Record{},
-		memo:    newMemo(math.MaxInt, math.MaxInt),
-		nextSeq: 1,
-		wake:    make(chan struct{}, 1),
-		stopped: make(chan struct{}),
+		lock:       lock,
+		cfg:        cfg,
+		logger:     logger,
+		next:       next,
+		segs:       map[uint32]*segment{},
+		records:    map[uint64]*Record{},
+		memo:       newMemo(math.MaxInt, math.MaxInt),
+		nextSeq:    1,
+		wake:       make(chan struct{}, 1),
+		stopped:    make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 
 		retryTimers: map[*time.Timer]struct{}{},
 		readAt:      readSegment,
 		writeAt:     writeSegment,
+		freeDiskFn:  freeDiskSpace,
 	}
 	if cfg.MaxUnprocessed > 0 {
 		s.room = make(chan struct{}, cfg.MaxUnprocessed)
@@ -304,10 +324,10 @@ func (rp *replay) apply(f frame) error {
 		if r == nil {
 			return nil
 		}
-		i := int(f.idx)
-		if i >= len(r.assocs) {
-			return fmt.Errorf("%w: association %d not in record %d", errCorrupt, i, f.seq)
+		if uint64(f.idx) >= uint64(len(r.assocs)) {
+			return fmt.Errorf("%w: association %d not in record %d", errCorrupt, f.idx, f.seq)
 		}
+		i := int(f.idx)
 		if r.state[i] == pending {
 			id := r.assocs[i].ID
 			p := rp.pending[id]
@@ -468,7 +488,7 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 		var readErr error
 		if r.seg.f == nil {
 			readErr = fmt.Errorf("segment %d is missing", r.seg.id)
-		} else if r.off+int64(r.length) > r.seg.size {
+		} else if r.off < 0 || r.off > r.seg.size || int64(r.length) > r.seg.size-r.off {
 			readErr = fmt.Errorf("record %d extends past segment %d", r.seq, r.seg.id)
 		}
 		if readErr != nil {
@@ -520,6 +540,9 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 	}
 	for id := range s.segs {
 		maxID = max(maxID, id)
+	}
+	if maxID == math.MaxUint32 {
+		return nil, errors.New("tail spool segment id overflow")
 	}
 	active, err := s.openSegmentLocked(maxID + 1)
 	if err != nil {
@@ -602,6 +625,10 @@ func (s *Spool) installLocked(w *logWriter, tmp string, snapshot int64) error {
 	if err := os.Rename(tmp, logPath(s.cfg.Directory)); err != nil {
 		w.f.Close()
 		return err
+	}
+	if dirF, err := os.Open(s.cfg.Directory); err == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
 	}
 	if s.log != nil {
 		s.log.f.Close()

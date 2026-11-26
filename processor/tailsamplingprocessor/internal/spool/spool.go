@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -186,6 +187,8 @@ type Spool struct {
 	retryTimers map[*time.Timer]struct{}
 	stopping    bool
 	stopped     chan struct{}
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
 	workers     sync.WaitGroup
 	inflight    int64
 	stats       Stats
@@ -194,6 +197,8 @@ type Spool struct {
 	readAt func(seg *segment, buf []byte, off int64) (int, error)
 	// writeAt writes request bytes into reserved segment space.
 	writeAt func(seg *segment, buf []byte, off int64) (int, error)
+	// freeDiskFn checks available bytes on the spool directory's filesystem.
+	freeDiskFn func(dir string) (int64, error)
 	// snapshotWritten, if set, runs after a checkpoint's snapshot is written
 	// and before it replaces the log; tests use it to hold the checkpoint.
 	snapshotWritten func(*logWriter)
@@ -228,13 +233,28 @@ type Stats struct {
 	UnprocessedRecords   int
 }
 
-var errStopped = errors.New("tail spool is stopped")
+// ErrStopped is returned when an operation is aborted because the spool is stopping.
+var ErrStopped = errors.New("tail spool is stopped")
+
+// BeginStop cancels in-flight delivery and recovery retry waits without
+// closing files yet, allowing the processor loop to drain before Stop.
+func (s *Spool) BeginStop() {
+	s.mu.Lock()
+	if s.stopCancel != nil {
+		s.stopCancel()
+	}
+	if s.readyCond != nil {
+		s.readyCond.Broadcast()
+	}
+	s.mu.Unlock()
+}
 
 // fatalLocked terminates before any deferred unlock or segment cleanup.
 // A failed persistence operation can leave memory ahead of the replayable log.
 func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 	fields = append(fields, zap.String("operation", op), zap.String("path", path), zap.Error(err))
 	s.logger.Error("Fatal tail spool storage failure", fields...)
+	_ = s.logger.Sync()
 	os.Exit(1)
 }
 
@@ -250,6 +270,13 @@ func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 // written, in the order they are registered in the log. On success the spool
 // retains assocs; the caller must not modify its elements.
 func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
+	if len(raw) > math.MaxUint32 {
+		return nil, fmt.Errorf("tail spool record too large: %d bytes", len(raw))
+	}
+	// Ensure the WAL frameRecord encoding (header + 20 bytes per assoc) fits within maxWALFrameBytes.
+	if int64(len(assocs)) > (maxWALFrameBytes-64)/20 {
+		return nil, fmt.Errorf("tail spool record has too many associations: %d", len(assocs))
+	}
 	if err := s.waitForRoom(ctx); err != nil {
 		return nil, err
 	}
@@ -282,10 +309,12 @@ func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arriva
 		}
 	}()
 	if err != nil {
-		s.fatalLocked("write segment", segmentPath(s.cfg.Directory, seg.id), err)
+		s.logger.Warn("Failed to write tail spool segment, rejecting request",
+			zap.Uint32("segment", seg.id), zap.Int64("offset", off), zap.Error(err))
+		return nil, fmt.Errorf("write tail spool segment: %w", err)
 	}
 	if s.stopping {
-		return nil, errStopped
+		return nil, ErrStopped
 	}
 	r := &Record{
 		seq: s.nextSeq, seg: seg, off: off, length: uint32(len(raw)), arrival: arrival.UnixNano(),
@@ -317,14 +346,16 @@ func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arriva
 // reserves space for it in the active segment.
 func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, error) {
 	if s.stopping {
-		return nil, 0, errStopped
+		return nil, 0, ErrStopped
 	}
 	if err := s.admitLocked(ctx); err != nil {
 		return nil, 0, err
 	}
 	if s.active.size > 0 && s.active.size+n > s.cfg.SegmentBytes {
 		if err := s.rotate(); err != nil {
-			s.fatalLocked("rotate segment", segmentPath(s.cfg.Directory, s.active.id+1), err)
+			s.logger.Warn("Failed to rotate tail spool segment, rejecting request",
+				zap.Uint32("segment", s.active.id), zap.Error(err))
+			return nil, 0, fmt.Errorf("rotate tail spool segment: %w", err)
 		}
 		if err := s.checkDeadlineLocked(ctx); err != nil {
 			return nil, 0, err
@@ -362,7 +393,7 @@ func (s *Spool) waitForRoom(ctx context.Context) error {
 		s.mu.Unlock()
 		return ctx.Err()
 	case <-s.stopped:
-		return errStopped
+		return ErrStopped
 	}
 }
 
@@ -377,6 +408,10 @@ func (s *Spool) freeRoomLocked() {
 func (s *Spool) admitLocked(ctx context.Context) error {
 	if err := s.checkDeadlineLocked(ctx); err != nil {
 		return err
+	}
+	if s.checkpointing && int64(len(s.log.tail)) >= max(s.cfg.CheckpointBytes, 64<<20) {
+		s.stats.RejectedBackpressure++
+		return fmt.Errorf("%w: checkpoint tail limit", ErrBackpressure)
 	}
 	if s.cfg.MinFreeDisk > 0 && s.freeDiskLocked() < s.cfg.MinFreeDisk {
 		s.stats.RejectedBackpressure++
@@ -398,11 +433,11 @@ func (s *Spool) checkDeadlineLocked(ctx context.Context) error {
 }
 
 // freeDiskLocked returns the free space of the directory's file system,
-// refreshed at most once a second.
+// refreshed at most once a second. Errors fail closed by returning 0.
 func (s *Spool) freeDiskLocked() int64 {
 	if now := time.Now(); now.Sub(s.freeDiskChecked) >= time.Second {
 		s.freeDiskChecked = now
-		free, err := freeDiskSpace(s.cfg.Directory)
+		free, err := s.freeDiskFn(s.cfg.Directory)
 		if err != nil {
 			if s.freeDisk >= 0 {
 				s.logger.Warn("Failed to check free disk space of the tail spool", zap.Error(err))
@@ -412,9 +447,8 @@ func (s *Spool) freeDiskLocked() int64 {
 			s.freeDisk = free
 		}
 	}
-	// An unknown amount does not block requests.
 	if s.freeDisk < 0 {
-		return s.cfg.MinFreeDisk
+		return 0
 	}
 	return s.freeDisk
 }

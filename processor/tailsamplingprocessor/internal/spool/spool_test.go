@@ -6,15 +6,21 @@ package spool
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
@@ -628,4 +634,277 @@ func TestFIFOReplacementAcrossSides(t *testing.T) {
 		got = append(got, e.ID[0])
 	}
 	require.Equal(t, "BC", string(got))
+}
+
+func TestWALCorruptLargeFrameHeaderNoOOM(t *testing.T) {
+	// 1) Frame length above maxWALFrameBytes (e.g. 0x3fffffff ~1 GiB) in a 16-byte WAL
+	// must fail fast as errCorrupt without attempting a ~1 GiB allocation.
+	dir := t.TempDir()
+	require.NoError(t, ensureDir(dir))
+	var huge [16]byte
+	binary.LittleEndian.PutUint32(huge[0:4], 0x3fffffff)
+	require.NoError(t, os.WriteFile(logPath(dir), huge[:], 0o600))
+	_, _, err := Open(testConfig(dir), zap.NewNop(), &spanSink{})
+	require.ErrorIs(t, err, errCorrupt)
+
+	// 2) Frame length within maxWALFrameBytes (e.g. 32 MiB) but larger than remaining file bytes
+	// must be treated as a torn tail without allocating 32 MiB.
+	dir2 := t.TempDir()
+	require.NoError(t, ensureDir(dir2))
+	var torn [16]byte
+	binary.LittleEndian.PutUint32(torn[0:4], 32<<20)
+	require.NoError(t, os.WriteFile(logPath(dir2), torn[:], 0o600))
+	s, _, err := Open(testConfig(dir2), zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	require.NoError(t, s.Stop())
+}
+
+func TestWALNegativeOrOverflowOffsetRejected(t *testing.T) {
+	// Negative offset in frameRecord is rejected during WAL decoding.
+	neg := (&frame{
+		kind: frameRecord, seq: 1, seg: 1, off: -1, length: 16,
+		assocs: []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}},
+	}).encode(nil)
+	_, err := decodeVersion(neg, walVersion)
+	require.ErrorIs(t, err, errCorrupt)
+
+	// Offset near math.MaxInt64 (which would overflow r.off + int64(r.length))
+	// must be caught and released safely during Open rather than surviving into delivery.
+	dir := t.TempDir()
+	require.NoError(t, ensureDir(dir))
+	segPath := segmentPath(dir, 1)
+	require.NoError(t, os.WriteFile(segPath, []byte("small-segment"), 0o600))
+	f, err := os.OpenFile(logPath(dir), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	w := newLogWriter(f, 0)
+	require.NoError(t, w.append(&frame{kind: frameHeader, seq: 2}))
+	require.NoError(t, w.append(&frame{
+		kind: frameRecord, seq: 1, seg: 1, off: math.MaxInt64 - 4, length: 16,
+		assocs: []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}},
+	}))
+	require.NoError(t, w.flush())
+	require.NoError(t, f.Close())
+
+	s, rec, err := Open(testConfig(dir), zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	require.Empty(t, rec.Refeed)
+	require.EqualValues(t, 1, s.Stats().ReleasedUnreadable)
+	require.NoError(t, s.Stop())
+}
+
+type blockingConsumer struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (*blockingConsumer) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+
+func (b *blockingConsumer) ConsumeTraces(ctx context.Context, _ ptrace.Traces) error {
+	b.once.Do(func() { close(b.entered) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestStopCancelsBlockedDelivery(t *testing.T) {
+	sink := &blockingConsumer{entered: make(chan struct{})}
+	s, _, err := Open(testConfig(t.TempDir()), zap.NewNop(), sink)
+	require.NoError(t, err)
+	s.Start()
+
+	r := registerFaultRecord(t, s, 1)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, r.assocs[0].ID, true)
+
+	select {
+	case <-sink.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery did not start")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.Stop() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop blocked on delivery consumer")
+	}
+}
+
+func TestReadRecoveredInterruptedByBeginStop(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.ReadRetries = 5
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	_ = registerFaultRecord(t, s, 1)
+	require.NoError(t, s.Stop())
+
+	s2, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s2.Stop()) }()
+	require.Len(t, rec.Refeed, 1)
+
+	called := make(chan struct{}, 1)
+	s2.readAt = func(*segment, []byte, int64) (int, error) {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, readErr := s2.ReadRecovered(rec.Refeed[0].Record)
+		errCh <- readErr
+	}()
+	<-called
+	s2.BeginStop()
+	select {
+	case readErr := <-errCh:
+		require.ErrorIs(t, readErr, ErrStopped)
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadRecovered did not exit promptly after BeginStop")
+	}
+	require.EqualValues(t, 0, s2.Stats().ReleasedUnreadable)
+}
+
+type permanentFirstConsumer struct {
+	calls atomic.Int32
+	good  atomic.Int32
+}
+
+func (*permanentFirstConsumer) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+
+func (p *permanentFirstConsumer) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
+	id := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).TraceID()
+	p.calls.Add(1)
+	if id[0] == 1 {
+		return consumererror.NewPermanent(errors.New("bad request"))
+	}
+	p.good.Add(1)
+	return nil
+}
+
+func TestPermanentConsumerErrorDoesNotBlockWorkers(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.MaxInflightRecords = 1
+	cfg.SegmentBytes = 1
+	sink := &permanentFirstConsumer{}
+	s, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	for _, id := range []byte{1, 2} {
+		r := registerFaultRecord(t, s, id)
+		var p Pending
+		s.Begin(r)
+		s.Attach(&p, r, 0)
+		s.End(r)
+		s.Decide(&p, r.assocs[0].ID, true)
+	}
+
+	require.Eventually(t, func() bool {
+		st := s.Stats()
+		return sink.good.Load() == 1 && st.LiveRecords == 0 && st.LiveSegments == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 1, s.Stats().DeliveryFailures)
+	require.EqualValues(t, 1, s.Stats().Delivered)
+}
+
+func TestBeginStopStopsWorkersWithoutSpinning(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	var once sync.Once
+	sink, err := consumer.NewTraces(func(ctx context.Context, _ ptrace.Traces) error {
+		calls.Add(1)
+		once.Do(func() { close(entered) })
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.NoError(t, err)
+
+	cfg := testConfig(t.TempDir())
+	cfg.MaxInflightRecords = 1
+	s, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	s.Start()
+
+	// Queue two kept records while worker 1 blocks on the first.
+	for _, id := range []byte{1, 2} {
+		r := registerFaultRecord(t, s, id)
+		var p Pending
+		s.Begin(r)
+		s.Attach(&p, r, 0)
+		s.End(r)
+		s.Decide(&p, r.assocs[0].ID, true)
+	}
+	<-entered
+
+	// BeginStop (before Stop) must stop workers promptly without spinning on the queued record.
+	s.BeginStop()
+	done := make(chan struct{})
+	go func() {
+		s.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("workers did not exit after BeginStop")
+	}
+	require.EqualValues(t, 1, calls.Load(), "worker must not re-attempt delivery after BeginStop")
+	require.NoError(t, s.Stop())
+}
+
+func TestFinishReplayRejectsMaxUint32SegmentOverflow(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, ensureDir(dir))
+	require.NoError(t, os.WriteFile(segmentPath(dir, math.MaxUint32), []byte("x"), 0o600))
+	_, _, err := Open(testConfig(dir), zap.NewNop(), &spanSink{})
+	require.ErrorContains(t, err, "segment id overflow")
+}
+
+func TestRegisterRejectsOversizedAssocsFrame(t *testing.T) {
+	s, _, err := Open(testConfig(t.TempDir()), zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	// Too many associations to fit in maxWALFrameBytes must be rejected before writing.
+	assocs := make([]Assoc, (maxWALFrameBytes/20)+1)
+	_, err = s.Register(t.Context(), []byte("x"), assocs, time.Now(), nil)
+	require.ErrorContains(t, err, "too many associations")
+}
+
+func TestCalcFreeBytesSignedAndOverflow(t *testing.T) {
+	// FreeBSD signed negative Bavail when root reserved blocks are used must fail-closed to 0.
+	require.EqualValues(t, 0, calcFreeBytes(int64(-1), int64(4096)))
+	require.EqualValues(t, 0, calcFreeBytes(int64(100), int64(-4096)))
+	require.EqualValues(t, 0, calcFreeBytes(uint64(100), int32(0)))
+	require.EqualValues(t, math.MaxInt64, calcFreeBytes(uint64(math.MaxUint64), uint64(4096)))
+	require.EqualValues(t, 40960, calcFreeBytes(uint64(10), int64(4096)))
+}
+
+func TestFrameLateOutOfBoundsIdxRejected(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, ensureDir(dir))
+	require.NoError(t, os.WriteFile(segmentPath(dir, 1), []byte("data"), 0o600))
+	f, err := os.OpenFile(logPath(dir), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	w := newLogWriter(f, 0)
+	require.NoError(t, w.append(&frame{kind: frameHeader, seq: 2}))
+	require.NoError(t, w.append(&frame{
+		kind: frameRecord, seq: 1, seg: 1, off: 0, length: 4,
+		assocs: []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}},
+	}))
+	require.NoError(t, w.append(&frame{kind: frameLate, seq: 1, idx: math.MaxUint32, keep: false}))
+	require.NoError(t, w.flush())
+	require.NoError(t, f.Close())
+
+	_, _, err = Open(testConfig(dir), zap.NewNop(), &spanSink{})
+	require.ErrorIs(t, err, errCorrupt)
 }

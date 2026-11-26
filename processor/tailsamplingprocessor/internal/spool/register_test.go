@@ -5,6 +5,7 @@ package spool
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -132,7 +133,7 @@ func TestRegisterWaitsForRoom(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 	require.NoError(t, s.Stop())
-	require.ErrorIs(t, <-registered, errStopped)
+	require.ErrorIs(t, <-registered, ErrStopped)
 
 	s, got, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
 	require.NoError(t, err)
@@ -237,7 +238,7 @@ func TestStopWaitsForWrites(t *testing.T) {
 
 	// The request is refused, as it was not registered before stopping.
 	close(release)
-	require.ErrorIs(t, <-registered, errStopped)
+	require.ErrorIs(t, <-registered, ErrStopped)
 	require.NoError(t, <-stopped)
 
 	s, got, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
@@ -439,4 +440,23 @@ func TestAdmissionBeforeAndAfterRotation(t *testing.T) {
 	require.Same(t, empty, next.seg)
 	require.Zero(t, next.off)
 	require.Equal(t, first.seq+1, next.seq)
+}
+
+func TestMinFreeDiskStatfsErrorFailsClosed(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.MinFreeDisk = 1024
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	s.mu.Lock()
+	s.freeDiskChecked = time.Time{}
+	s.freeDiskFn = func(string) (int64, error) {
+		return 0, errors.New("statfs failed")
+	}
+	s.mu.Unlock()
+
+	_, err = s.Register(t.Context(), []byte("payload"), nil, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.EqualValues(t, 1, s.Stats().RejectedBackpressure)
 }

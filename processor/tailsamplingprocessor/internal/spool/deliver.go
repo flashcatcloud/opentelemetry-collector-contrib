@@ -4,11 +4,11 @@
 package spool // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/spool"
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 )
@@ -58,6 +58,9 @@ func (s *Spool) Stop() error {
 		close(s.stopped)
 	}
 	s.stopping = true
+	if s.stopCancel != nil {
+		s.stopCancel()
+	}
 	for t := range s.retryTimers {
 		t.Stop()
 	}
@@ -74,8 +77,21 @@ func (s *Spool) Stop() error {
 	for _, seg := range s.segs {
 		seg.f.Close()
 	}
-	s.lock.Close()
+	if s.lock != nil {
+		s.lock.Close()
+	}
 	return err
+}
+
+func (s *Spool) sleepWithStop(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-s.stopCtx.Done():
+		return false
+	}
 }
 
 func (s *Spool) overBudgetLocked(r *Record) bool {
@@ -86,15 +102,19 @@ func (s *Spool) worker() {
 	defer s.workers.Done()
 	for {
 		s.mu.Lock()
-		for !s.stopping && (len(s.ready) == 0 || s.overBudgetLocked(s.ready[0])) {
+		for !s.stopping && s.stopCtx.Err() == nil && (len(s.ready) == 0 || s.overBudgetLocked(s.ready[0])) {
 			s.readyCond.Wait()
 		}
-		if s.stopping {
+		if s.stopping || s.stopCtx.Err() != nil {
 			s.mu.Unlock()
 			return
 		}
 		r := s.ready[0]
+		s.ready[0] = nil
 		s.ready = s.ready[1:]
+		if len(s.ready) == 0 {
+			s.ready = nil
+		}
 		s.inflight += int64(r.length)
 		keep := make(map[Assoc]struct{}, r.keeps)
 		for i, st := range r.state {
@@ -202,6 +222,9 @@ func (s *Spool) commitUnreadableLocked(r *Record, err error) error {
 // reports whether the record was delivered, or the error that prevented
 // reading it.
 func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
+	if s.stopCtx.Err() != nil {
+		return false, nil
+	}
 	td, err := s.readRecord(r)
 	if err != nil {
 		return false, err
@@ -209,7 +232,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 	spans := filterKept(td, keep)
 	backoff := 50 * time.Millisecond
 	for {
-		err := s.next.ConsumeTraces(context.Background(), td)
+		err := s.next.ConsumeTraces(s.stopCtx, td)
 		if err == nil {
 			s.mu.Lock()
 			s.stats.Delivered++
@@ -217,15 +240,25 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			s.mu.Unlock()
 			return true, nil
 		}
+		if consumererror.IsPermanent(err) {
+			s.mu.Lock()
+			s.stats.DeliveryFailures++
+			s.mu.Unlock()
+			s.logger.Error("Tail spool delivery permanently rejected, dropping record",
+				zap.Uint64("seq", r.seq), zap.Int("spans", spans), zap.Error(err))
+			return true, nil
+		}
 		s.mu.Lock()
 		s.stats.DeliveryFailures++
-		stopping := s.stopping
+		stopping := s.stopping || s.stopCtx.Err() != nil
 		s.mu.Unlock()
 		if stopping {
 			return false, nil
 		}
 		s.logger.Warn("Tail spool delivery failed, retrying", zap.Uint64("seq", r.seq), zap.Duration("backoff", backoff), zap.Error(err))
-		time.Sleep(backoff)
+		if !s.sleepWithStop(backoff) {
+			return false, nil
+		}
 		backoff = min(2*backoff, 5*time.Second)
 		// A consumer may have modified td before failing; start from the
 		// stored bytes again.
@@ -241,21 +274,31 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 // the error is returned.
 func (s *Spool) ReadRecovered(r *Record) (ptrace.Traces, error) {
 	for {
+		if s.stopCtx.Err() != nil {
+			return ptrace.Traces{}, ErrStopped
+		}
 		td, err := s.readRecord(r)
 		if err == nil {
 			return td, nil
 		}
 		s.mu.Lock()
+		if s.stopping || s.stopCtx.Err() != nil {
+			s.mu.Unlock()
+			return ptrace.Traces{}, ErrStopped
+		}
 		if !s.retryReadLocked(r, err) {
 			s.releaseUnreadableLocked(r, err)
 			s.mu.Unlock()
 			return ptrace.Traces{}, err
 		}
+		failures := r.readFailures
 		s.mu.Unlock()
-		delay := readBackoff(r.readFailures)
+		delay := readBackoff(failures)
 		s.logger.Warn("Failed to read tail spool record, retrying",
-			zap.Uint64("seq", r.seq), zap.Int("failures", r.readFailures), zap.Duration("backoff", delay), zap.Error(err))
-		time.Sleep(delay)
+			zap.Uint64("seq", r.seq), zap.Int("failures", failures), zap.Duration("backoff", delay), zap.Error(err))
+		if !s.sleepWithStop(delay) {
+			return ptrace.Traces{}, ErrStopped
+		}
 	}
 }
 

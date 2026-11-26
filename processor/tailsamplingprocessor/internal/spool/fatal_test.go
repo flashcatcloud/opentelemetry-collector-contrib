@@ -131,7 +131,7 @@ func TestPersistenceFailure(t *testing.T) {
 		"T-append": "append registration", "T-flush": "flush registration", "T-complete": "flush registration",
 		"K": "append WAL frame", "D": "append WAL frame", "V": "append WAL frame", "L": "append WAL frame",
 		"drop-C": "append WAL frame", "drop-remove": "flush WAL before segment removal", "drop-flush": "flush WAL",
-		"unreadable": "commit unreadable record", "write": "write segment", "short": "write segment", "rotate": "rotate segment", "sync": "sync segment",
+		"unreadable": "commit unreadable record", "sync": "sync segment",
 		"checkpoint-sync": "install checkpoint", "checkpoint-create": "write checkpoint", "checkpoint-flush": "write checkpoint", "checkpoint-tail": "append checkpoint tail", "checkpoint-tail-write": "append checkpoint tail", "checkpoint-rename": "install checkpoint", "checkpoint-race": "append WAL frame",
 	}
 	for fault, op := range cases {
@@ -268,17 +268,6 @@ func runPersistenceFault(t *testing.T, dir, fault string, workers int) {
 		s.mu.Lock()
 		s.releaseUnreadableLocked(r, io.ErrUnexpectedEOF)
 		s.mu.Unlock()
-	case "write", "short":
-		s.writeAt = func(*segment, []byte, int64) (int, error) {
-			if fault == "write" {
-				return 0, io.ErrClosedPipe
-			}
-			return 0, nil
-		}
-		registerFaultRecord(t, s, 26)
-	case "rotate":
-		require.NoError(t, os.Mkdir(segmentPath(dir, r.seg.id+1), 0o700))
-		registerFaultRecord(t, s, 26)
 	case "sync":
 		require.NoError(t, r.seg.f.Close())
 		s.cfg.SyncOnRotate = true
@@ -512,4 +501,40 @@ func TestTemporaryConsumerErrorRetries(t *testing.T) {
 	require.EqualValues(t, 1, stats.Delivered)
 	require.EqualValues(t, want, stats.DeliveredSpans)
 	require.Equal(t, want, sinkSpans(sink))
+}
+
+func TestRegisterSegmentWriteOrRotateFailureReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	cfg := faultConfig(dir, 1)
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	first := registerFaultRecord(t, s, 1)
+
+	// Segment write failure before WAL append returns an error instead of exiting.
+	s.writeAt = func(*segment, []byte, int64) (int, error) {
+		return 0, io.ErrClosedPipe
+	}
+	_, err = s.Register(t.Context(), []byte("abc"), nil, time.Now(), nil)
+	require.Error(t, err)
+
+	// Short write also returns an error instead of exiting.
+	s.writeAt = func(*segment, []byte, int64) (int, error) {
+		return 1, nil
+	}
+	_, err = s.Register(t.Context(), []byte("abc"), nil, time.Now(), nil)
+	require.Error(t, err)
+
+	// Segment rotate failure before WAL append returns an error instead of exiting.
+	s.writeAt = writeSegment
+	blocker := segmentPath(dir, s.active.id+1)
+	require.NoError(t, os.Mkdir(blocker, 0o700))
+	_, err = s.Register(t.Context(), []byte("abc"), nil, time.Now(), nil)
+	require.Error(t, err)
+	require.NoError(t, os.Remove(blocker))
+
+	// Subsequent normal registration succeeds cleanly.
+	next := registerFaultRecord(t, s, 2)
+	require.Equal(t, first.seq+1, next.seq)
 }

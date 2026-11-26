@@ -243,7 +243,7 @@ func (tsp *tailSamplingSpanProcessor) processSpooledTrace(b traceBatch, arrival 
 		return
 	case samplingpolicy.Sampled:
 		tsp.spool.Inherit(b.rec, b.idx, true)
-	case samplingpolicy.NotSampled:
+	case samplingpolicy.NotSampled, samplingpolicy.Dropped:
 		tsp.spool.Inherit(b.rec, b.idx, false)
 		tsp.releaseNotSampledTrace(id, actualData)
 	default:
@@ -257,8 +257,8 @@ func (tsp *tailSamplingSpanProcessor) processSpooledTrace(b traceBatch, arrival 
 }
 
 // restoreSpool rebuilds the decisions and pending traces of the previous
-// run before new requests are processed.
-func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, tickChan <-chan time.Time) {
+// run before new requests are processed. It returns false if stopped early.
+func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, tickChan <-chan time.Time) bool {
 	start := time.Now()
 	var active []spool.MemoEntry
 	for _, e := range recovered.Memo {
@@ -299,6 +299,9 @@ func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, t
 		// An unreadable record has been released by the spool.
 		td, err := tsp.spool.ReadRecovered(rr.Record)
 		if err != nil {
+			if errors.Is(err, spool.ErrStopped) {
+				return false
+			}
 			continue
 		}
 		open := make(map[spool.Assoc]int, len(rr.Assocs))
@@ -331,4 +334,5 @@ func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, t
 		zap.Int("refeed_fragments", fragments),
 		zap.Int("pending_traces", len(tsp.idToTrace)),
 		zap.Duration("duration", time.Since(start)))
+	return true
 }

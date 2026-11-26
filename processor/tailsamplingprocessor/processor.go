@@ -554,8 +554,14 @@ func (tsp *tailSamplingSpanProcessor) loop() {
 	defer ticker.Stop()
 	defer close(tsp.doneChan)
 	if tsp.recovered != nil {
-		tsp.restoreSpool(tsp.recovered, ticker.C)
+		ok := tsp.restoreSpool(tsp.recovered, ticker.C)
 		tsp.recovered = nil
+		if !ok {
+			if tsp.decisionBatcher != nil {
+				tsp.decisionBatcher.Stop()
+			}
+			return
+		}
 	}
 	for tsp.iter(ticker.C, tsp.workChan) {
 	}
@@ -566,6 +572,15 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 	// only signals the shutdown.
 	var spoolWake <-chan struct{}
 	if tsp.spool != nil && workChan != nil {
+		// Prioritize shutdown over spoolWake/tickChan to avoid racing with a closed workChan.
+		select {
+		case _, ok := <-workChan:
+			if !ok {
+				tsp.decisionBatcher.Stop()
+				return false
+			}
+		default:
+		}
 		spoolWake = tsp.spool.Wake()
 	}
 	select {
@@ -1342,6 +1357,9 @@ func tailStorageExtension(host component.Host, storageID component.ID) (tailstor
 
 // Shutdown is invoked during service shutdown.
 func (tsp *tailSamplingSpanProcessor) Shutdown(context.Context) error {
+	if tsp.spool != nil {
+		tsp.spool.BeginStop()
+	}
 	// All receivers will be shutdown before processors so no sends will be done anymore.
 	close(tsp.workChan)
 	if tsp.doneChan != nil {

@@ -1,3 +1,6 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
 // Command poisonprobe sends, over OTLP/HTTP JSON, one span whose attributes
 // nest deeper than the protobuf decoder accepts, followed by ordinary spans,
 // and reports which of them reach the sink.

@@ -19,6 +19,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/processortest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/sampling"
@@ -492,4 +494,165 @@ func runSpoolDiff(t *testing.T, cfg Config, seed uint64, restart, exact bool) {
 	}
 	require.Equal(t, want, got, "seed %d: span multiplicity differs", seed)
 	require.Equal(t, wantBody, gotBody, "seed %d: span content differs", seed)
+}
+
+func TestSpoolConfigNegativeValuesRejected(t *testing.T) {
+	base := func() Config {
+		return Config{
+			DecisionWait:            time.Second,
+			NumTraces:               100,
+			ExpectedNewTracesPerSec: 10,
+			SamplingStrategy:        samplingStrategyTraceComplete,
+			Spool:                   &SpoolConfig{Directory: t.TempDir()},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*SpoolConfig)
+	}{
+		{"segment_size", func(s *SpoolConfig) { s.SegmentSize = -1 }},
+		{"checkpoint_size", func(s *SpoolConfig) { s.CheckpointSize = -1 }},
+		{"max_inflight_records", func(s *SpoolConfig) { s.MaxInflightRecords = -1 }},
+		{"max_inflight_bytes", func(s *SpoolConfig) { s.MaxInflightBytes = -1 }},
+		{"min_free_disk", func(s *SpoolConfig) { s.MinFreeDisk = -1 }},
+		{"min_deadline_remaining", func(s *SpoolConfig) { s.MinDeadlineRemaining = -time.Millisecond }},
+		{"read_retries", func(s *SpoolConfig) { s.ReadRetries = -1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(cfg.Spool)
+			require.Error(t, cfg.Validate())
+		})
+	}
+}
+
+func TestSpoolDropPolicyLateSpanNoWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	set := processortest.NewNopSettings(metadata.Type)
+	set.Logger = zap.New(core)
+
+	var c testTSPController
+	cfg := Config{
+		DecisionWait:            time.Second,
+		NumTraces:               100,
+		ExpectedNewTracesPerSec: 10,
+		SamplingStrategy:        samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{
+				Name: "drop-all",
+				Type: Drop,
+			},
+			DropCfg: DropCfg{
+				SubPolicyCfg: []AndSubPolicyCfg{{
+					sharedPolicyCfg: sharedPolicyCfg{Name: "all", Type: AlwaysSample},
+				}},
+			},
+		}},
+		Spool:   &SpoolConfig{Directory: t.TempDir()},
+		Options: []Option{withManualTicks(&c)},
+	}
+	sink := newSpanCounter()
+	p, err := newTracesProcessor(t.Context(), set, sink, cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	tid := pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	mkSpan := func(sid byte) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(tid)
+		sp.SetSpanID(pcommon.SpanID{sid})
+		return td
+	}
+
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(1)))
+	waitSpoolTaken(t, p)
+	c.waitForTick()
+	c.waitForTick()
+
+	// Late span arriving after Drop decision with non_sampled_cache_size == 0.
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(2)))
+	waitSpoolTaken(t, p)
+	require.Empty(t, logs.FilterMessage("Unexpected sampling decision").All())
+}
+
+func TestShutdownDuringRestoreSpoolDoesNotEnterIter(t *testing.T) {
+	dir := t.TempDir()
+	mkCfg := func(c *testTSPController) Config {
+		return Config{
+			DecisionWait:            time.Second,
+			NumTraces:               100,
+			ExpectedNewTracesPerSec: 10,
+			SamplingStrategy:        samplingStrategyTraceComplete,
+			PolicyCfgs: []PolicyCfg{{
+				sharedPolicyCfg: sharedPolicyCfg{
+					Name:          "errors",
+					Type:          StatusCode,
+					StatusCodeCfg: StatusCodeCfg{StatusCodes: []string{"ERROR"}},
+				},
+			}},
+			Spool:   &SpoolConfig{Directory: dir},
+			Options: []Option{withManualTicks(c)},
+		}
+	}
+	mkSpan := func(tidByte, sidByte byte, isErr bool) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{tidByte})
+		sp.SetSpanID(pcommon.SpanID{sidByte})
+		if isErr {
+			sp.Status().SetCode(ptrace.StatusCodeError)
+		}
+		return td
+	}
+
+	// Run 1: ingest two fragments of trace 1 (normal + ERROR) and shut down before decision.
+	var c1 testTSPController
+	p1, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), mkCfg(&c1))
+	require.NoError(t, err)
+	require.NoError(t, p1.Start(t.Context(), componenttest.NewNopHost()))
+	require.NoError(t, p1.ConsumeTraces(t.Context(), mkSpan(1, 1, false)))
+	require.NoError(t, p1.ConsumeTraces(t.Context(), mkSpan(1, 2, true)))
+	waitSpoolTaken(t, p1)
+	require.NoError(t, p1.Shutdown(t.Context()))
+
+	// Run 2: pre-cancel BeginStop before loop runs restoreSpool, also wake spoolWake with a new record,
+	// then shut down. loop() must exit without entering iter() or advancing WAL watermarks.
+	var c2 testTSPController
+	p2, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), mkCfg(&c2))
+	require.NoError(t, err)
+	tsp2 := p2.(*shardedProcessor).shards[0]
+	recovered, err := tsp2.startSpool()
+	require.NoError(t, err)
+	tsp2.recovered = recovered
+	tsp2.doneChan = make(chan struct{})
+	tsp2.spool.BeginStop()
+	require.NoError(t, p2.ConsumeTraces(t.Context(), mkSpan(2, 3, false)))
+	close(tsp2.workChan)
+	go tsp2.loop()
+	<-tsp2.doneChan
+	require.NoError(t, tsp2.spool.Stop())
+
+	// Run 3: full recovery and decision must still sample both spans of trace 1 cleanly.
+	var c3 testTSPController
+	sink3 := newSpanCounter()
+	p3, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), sink3, mkCfg(&c3))
+	require.NoError(t, err)
+	require.NoError(t, p3.Start(t.Context(), componenttest.NewNopHost()))
+	waitSpoolTaken(t, p3)
+	c3.waitForTick()
+	c3.waitForTick()
+	sp3 := p3.(*shardedProcessor).shards[0].spool
+	require.Eventually(t, func() bool {
+		st := sp3.Stats()
+		return st.ReadyRecords == 0 && st.LiveRecords == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, p3.Shutdown(t.Context()))
+
+	got, _ := sink3.snapshot()
+	require.Equal(t, 1, got[pcommon.SpanID{1}])
+	require.Equal(t, 1, got[pcommon.SpanID{2}])
+	require.Zero(t, got[pcommon.SpanID{3}])
 }

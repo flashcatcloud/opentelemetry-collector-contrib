@@ -5,9 +5,12 @@
 
 package spool // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/spool"
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
-// lockDir does not lock on platforms without flock.
+// lockDir rejects unsupported platforms rather than running without a lock.
 func lockDir(string) (*os.File, error) {
-	return nil, nil
+	return nil, errors.New("tail spool directory locking is not supported on this platform")
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -192,4 +193,49 @@ func TestRuntimeCheckpointMatchesActiveWALAfterLegacyUpgrade(t *testing.T) {
 		require.Equal(t, map[uint64][]assocState{a.seq: {kept}, again.seq: {unsettled}, unseen.seq: {unsettled}}, states)
 		require.NoError(t, opened.Stop())
 	}
+}
+
+func TestCheckpointTailLimitBackpressure(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.CheckpointBytes = 1024
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	s.snapshotWritten = func(*logWriter) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+
+	// Drive WAL growth past CheckpointBytes so background checkpoint starts and pauses.
+	for i := byte(1); i <= 40; i++ {
+		r := registerFaultRecord(t, s, i)
+		s.Begin(r)
+		s.End(r)
+		select {
+		case <-entered:
+			goto paused
+		default:
+		}
+	}
+	<-entered
+paused:
+	// Simulate a slow disk causing s.log.tail to reach the backpressure threshold.
+	s.mu.Lock()
+	s.log.tail = make([]byte, max(s.cfg.CheckpointBytes, 64<<20))
+	s.mu.Unlock()
+
+	_, err = s.Register(t.Context(), []byte("x"), nil, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+
+	close(release)
+	s.background.Wait()
+	// After checkpoint finishes, registration resumes normally.
+	_, err = s.Register(t.Context(), []byte("x"), nil, time.Now(), nil)
+	require.NoError(t, err)
 }

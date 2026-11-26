@@ -50,7 +50,9 @@ func (f foldCheckedFactory[K]) CreateFunction(ctx ottl.FunctionContext, args ott
 
 func checkFoldCalls[K any](funcs map[string]ottl.Factory[K], conditions []string, filter *ottlConditionFilter) map[string]ottl.Factory[K] {
 	for _, name := range []string{"Now", "Time", "UUID", "UUIDv7"} {
-		funcs[name] = foldCheckedFactory[K]{funcs[name], conditions, filter}
+		if base, ok := funcs[name]; ok && base != nil {
+			funcs[name] = foldCheckedFactory[K]{base, conditions, filter}
+		}
 	}
 	return funcs
 }

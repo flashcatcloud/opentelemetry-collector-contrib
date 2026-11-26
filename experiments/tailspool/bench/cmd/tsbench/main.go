@@ -1,3 +1,6 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
 // Command tsbench drives the tail spool benchmark: a deterministic OTLP load
 // generator, a sink that counts every received span, and a report comparing
 // two sink dumps.

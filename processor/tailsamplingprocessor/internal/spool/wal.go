@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
+const maxWALFrameBytes = 64 << 20
+
 // Frame types of the registration log.
 const (
 	// frameHeader starts a checkpoint: version and next record sequence.
@@ -139,13 +141,16 @@ func decodeVersion(p []byte, version uint32) (frame, error) {
 		f.seq = r.u64()
 		f.seg = r.u32()
 		f.off = int64(r.u64())
+		if r.ok() && f.off < 0 {
+			return f, fmt.Errorf("%w: negative record offset %d", errCorrupt, f.off)
+		}
 		f.length = r.u32()
 		f.arrival = int64(r.u64())
-		n := int(r.u32())
-		if r.ok() && len(r.b) != n*20 {
+		n := r.u32()
+		if r.ok() && int64(len(r.b)) != int64(n)*20 {
 			return f, errCorrupt
 		}
-		f.assocs = make([]Assoc, n)
+		f.assocs = make([]Assoc, int(n))
 		for i := range f.assocs {
 			f.assocs[i] = Assoc{ID: r.id(), Resource: r.u32()}
 		}
@@ -228,6 +233,9 @@ func newLogWriter(f *os.File, size int64) *logWriter {
 func (l *logWriter) append(fr *frame) error {
 	l.buf = fr.encode(append(l.buf[:0], make([]byte, 8)...))
 	payload := l.buf[8:]
+	if len(payload) > maxWALFrameBytes {
+		return fmt.Errorf("tail spool WAL frame too large: %d bytes", len(payload))
+	}
 	binary.LittleEndian.PutUint32(l.buf[0:4], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(l.buf[4:8], crc32.Checksum(payload, castagnoli))
 	if l.tail != nil {
@@ -254,6 +262,14 @@ func (l *logWriter) flush() error { return l.w.Flush() }
 // last one. A trailing partial frame, left by a process killed between write
 // calls, ends the log; a checksum mismatch is reported as corruption.
 func readLog(r io.Reader, fn func(frame) error) (int64, error) {
+	fileSize := int64(-1)
+	if st, ok := r.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if info, err := st.Stat(); err == nil {
+			fileSize = info.Size()
+		}
+	} else if lr, ok := r.(interface{ Len() int }); ok {
+		fileSize = int64(lr.Len())
+	}
 	br := bufio.NewReaderSize(r, 1<<20)
 	version := uint32(walVersion)
 	var off int64
@@ -266,8 +282,11 @@ func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 			return off, err
 		}
 		n := binary.LittleEndian.Uint32(hdr[0:4])
-		if n > 1<<30 {
+		if n == 0 || n > maxWALFrameBytes {
 			return off, fmt.Errorf("%w: frame of %d bytes at offset %d", errCorrupt, n, off)
+		}
+		if fileSize >= 0 && int64(n) > fileSize-off-8 {
+			return off, nil
 		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(br, payload); err != nil {
