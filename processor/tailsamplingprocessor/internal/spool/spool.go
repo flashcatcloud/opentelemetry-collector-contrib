@@ -60,6 +60,9 @@ type Config struct {
 	// MinFreeDisk rejects new requests while the directory's file system has
 	// less free space. Zero disables the check.
 	MinFreeDisk int64
+	// MaxDiskBytes bounds total on-disk segment bytes held by the spool.
+	// Zero disables the cap.
+	MaxDiskBytes int64
 	// MinDeadlineRemaining rejects requests whose deadline is closer, as the
 	// response may not reach the client in time.
 	MinDeadlineRemaining time.Duration
@@ -167,11 +170,17 @@ type Spool struct {
 	// processor begins them; wake signals that it is not empty. room holds
 	// a token for each of them and for each Register writing one, and is nil
 	// without MaxUnprocessed.
-	unprocessed     []*Record
-	room            chan struct{}
-	wake            chan struct{}
-	freeDisk        int64
-	freeDiskChecked time.Time
+	unprocessed       []*Record
+	room              chan struct{}
+	wake              chan struct{}
+	diskBytes         int64
+	diskLimitLogLast  time.Time
+	diskLimitDropped  uint64
+	diskLimitRejected uint64
+	deliveryLogLast   time.Time
+	deliveryLogSuppr  uint64
+	freeDisk          int64
+	freeDiskChecked   time.Time
 
 	// checkpointing is set while a checkpoint is written outside the lock;
 	// lastSnapshot is the size of the last one written.
@@ -223,14 +232,18 @@ type Stats struct {
 	// they were written.
 	RejectedExpired      uint64
 	RejectedBackpressure uint64
-	Evicted              uint64
-	Checkpoints          uint64
-	LiveRecords          int
-	LiveSegments         int
-	PendingTraces        int
-	ReadyRecords         int
-	RetryingRecords      int
-	UnprocessedRecords   int
+	// DroppedBacklog and DroppedBacklogBytes count ready records dropped when
+	// MaxDiskBytes is exceeded.
+	DroppedBacklog      uint64
+	DroppedBacklogBytes uint64
+	Evicted             uint64
+	Checkpoints         uint64
+	LiveRecords         int
+	LiveSegments        int
+	PendingTraces       int
+	ReadyRecords        int
+	RetryingRecords     int
+	UnprocessedRecords  int
 }
 
 // ErrStopped is returned when an operation is aborted because the spool is stopping.
@@ -351,6 +364,11 @@ func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, er
 	if err := s.admitLocked(ctx); err != nil {
 		return nil, 0, err
 	}
+	if s.cfg.MaxDiskBytes > 0 && s.diskBytes+n > s.cfg.MaxDiskBytes {
+		if err := s.evictReadyForDiskLocked(n); err != nil {
+			return nil, 0, err
+		}
+	}
 	if s.active.size > 0 && s.active.size+n > s.cfg.SegmentBytes {
 		if err := s.rotate(); err != nil {
 			s.logger.Warn("Failed to rotate tail spool segment, rejecting request",
@@ -364,9 +382,143 @@ func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, er
 	seg := s.active
 	off := seg.size
 	seg.size += n
+	s.diskBytes += n
 	seg.writers++
 	s.writing.Add(1)
 	return seg, off, nil
+}
+
+// evictReadyForDiskLocked drops the oldest reclaimable segments' ready backlog
+// records until total segment bytes fit within MaxDiskBytes, logging a
+// throttled error for visibility. Segments pinned by in-flight delivery
+// workers, pending traces, active writers, or background fsync are skipped so
+// ready records are never dropped without actually reclaiming disk space.
+func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
+	// Never wipe ready backlog for a single request that can never fit.
+	if incoming > s.cfg.MaxDiskBytes {
+		s.stats.RejectedBackpressure++
+		s.diskLimitRejected++
+		s.maybeLogDiskLimitLocked("Tail spool request exceeds max_disk_bytes, rejecting", incoming, 0, 0, 0)
+		return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
+	}
+	// If the active segment already has zero live references and no active
+	// writers, rotate it first so it is reclaimed before dropping ready data.
+	if s.active.size > 0 && s.active.refs == 0 && s.active.writers == 0 {
+		if err := s.rotate(); err != nil {
+			s.logger.Warn("Failed to rotate unreferenced active segment", zap.Uint32("segment", s.active.id), zap.Error(err))
+		}
+		if s.diskBytes+incoming <= s.cfg.MaxDiskBytes {
+			return nil
+		}
+	}
+
+	// Count ready records per segment to identify which segments can actually
+	// be freed (all refs are in s.ready, no active writers, not syncing).
+	readyBySeg := make(map[*segment]int)
+	for _, r := range s.ready {
+		readyBySeg[r.seg]++
+	}
+	var reclaimableSegs []*segment
+	var totalReclaimable int64
+	for seg, cnt := range readyBySeg {
+		if cnt == seg.refs && seg.writers == 0 && !seg.syncing {
+			reclaimableSegs = append(reclaimableSegs, seg)
+			totalReclaimable += seg.size
+		}
+	}
+	if s.diskBytes-totalReclaimable+incoming > s.cfg.MaxDiskBytes {
+		s.stats.RejectedBackpressure++
+		s.diskLimitRejected++
+		s.maybeLogDiskLimitLocked("Tail spool disk limit exceeded with insufficient reclaimable ready backlog, rejecting request",
+			incoming, 0, 0, 0)
+		return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
+	}
+
+	// Select the oldest reclaimable segments needed to fit incoming.
+	sort.Slice(reclaimableSegs, func(i, j int) bool { return reclaimableSegs[i].id < reclaimableSegs[j].id })
+	need := s.diskBytes + incoming - s.cfg.MaxDiskBytes
+	dropSegs := make(map[*segment]struct{})
+	var planned int64
+	for _, seg := range reclaimableSegs {
+		if planned >= need {
+			break
+		}
+		dropSegs[seg] = struct{}{}
+		planned += seg.size
+	}
+
+	beforeBytes := s.diskBytes
+	var droppedRecs uint64
+	var firstSeq, lastSeq uint64
+	keptReady := s.ready[:0]
+	for _, r := range s.ready {
+		if _, drop := dropSegs[r.seg]; !drop {
+			keptReady = append(keptReady, r)
+			continue
+		}
+		if firstSeq == 0 {
+			firstSeq = r.seq
+		}
+		lastSeq = r.seq
+		droppedRecs++
+		s.stats.DroppedBacklog++
+		s.stats.DroppedBacklogBytes += uint64(r.length)
+		s.diskLimitDropped++
+		s.appendLocked(&frame{kind: frameCommit, seq: r.seq})
+		s.releaseLocked(r)
+	}
+	for i := len(keptReady); i < len(s.ready); i++ {
+		s.ready[i] = nil
+	}
+	if len(keptReady) == 0 {
+		s.ready = nil
+	} else {
+		s.ready = keptReady
+	}
+	// If s.active was among dropSegs, its refs are now 0; rotate to reclaim it.
+	if s.diskBytes+incoming > s.cfg.MaxDiskBytes && s.active.size > 0 && s.active.refs == 0 && s.active.writers == 0 {
+		if err := s.rotate(); err != nil {
+			s.logger.Warn("Failed to rotate unreferenced active segment", zap.Uint32("segment", s.active.id), zap.Error(err))
+		}
+	}
+	if droppedRecs > 0 {
+		if len(s.ready) > 0 {
+			s.readyCond.Broadcast()
+		}
+		s.maybeLogDiskLimitLocked("Tail spool disk limit exceeded, dropped oldest ready backlog records",
+			incoming, beforeBytes-s.diskBytes, firstSeq, lastSeq)
+	}
+	if s.diskBytes+incoming > s.cfg.MaxDiskBytes {
+		s.stats.RejectedBackpressure++
+		s.diskLimitRejected++
+		s.maybeLogDiskLimitLocked("Tail spool disk limit exceeded after backlog eviction, rejecting request",
+			incoming, 0, 0, 0)
+		return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
+	}
+	return nil
+}
+
+const diskLimitLogInterval = 5 * time.Second
+
+func (s *Spool) maybeLogDiskLimitLocked(msg string, incoming, reclaimed int64, firstSeq, lastSeq uint64) {
+	now := time.Now()
+	if !s.diskLimitLogLast.IsZero() && now.Sub(s.diskLimitLogLast) < diskLimitLogInterval {
+		return
+	}
+	s.diskLimitLogLast = now
+	dropped := s.diskLimitDropped
+	rejected := s.diskLimitRejected
+	s.diskLimitDropped = 0
+	s.diskLimitRejected = 0
+	s.logger.Error(msg,
+		zap.Uint64("dropped_records_since_last_log", dropped),
+		zap.Uint64("rejected_requests_since_last_log", rejected),
+		zap.Uint64("first_seq", firstSeq),
+		zap.Uint64("last_seq", lastSeq),
+		zap.Int64("reclaimed_bytes", reclaimed),
+		zap.Int64("incoming_bytes", incoming),
+		zap.Int64("disk_bytes", s.diskBytes),
+		zap.Int64("max_disk_bytes", s.cfg.MaxDiskBytes))
 }
 
 // wroteLocked ends a write reserved by reserveLocked.
@@ -670,9 +822,32 @@ func (s *Spool) settleLocked(r *Record, i int, keep bool) {
 	}
 }
 
+// compactReady retains only kept associations once a record is fully settled,
+// freeing dropped associations and the state slice while queued for delivery.
+// It allocates a new slice so any concurrent checkpoint snapshot keeps reading
+// the immutable pre-compaction slice safely.
+func (r *Record) compactReady() {
+	if r.state != nil && r.keeps < len(r.assocs) {
+		keptAssocs := make([]Assoc, 0, r.keeps)
+		for i, st := range r.state {
+			if st == kept {
+				keptAssocs = append(keptAssocs, r.assocs[i])
+			}
+		}
+		r.assocs = keptAssocs
+		r.attachedThrough = len(keptAssocs)
+	}
+	r.state = nil
+}
+
 // finishLocked queues a record with kept spans for delivery, or commits it.
 func (s *Spool) finishLocked(r *Record) {
 	if r.keeps > 0 {
+		// Compact metadata during live execution (s.log != nil); keep r.state
+		// intact during WAL replay until finishReplay completes.
+		if s.log != nil {
+			r.compactReady()
+		}
 		s.ready = append(s.ready, r)
 		s.readyCond.Signal()
 		return

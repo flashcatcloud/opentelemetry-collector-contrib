@@ -117,9 +117,15 @@ func (s *Spool) worker() {
 		}
 		s.inflight += int64(r.length)
 		keep := make(map[Assoc]struct{}, r.keeps)
-		for i, st := range r.state {
-			if st == kept {
-				keep[r.assocs[i]] = struct{}{}
+		if r.state == nil {
+			for _, a := range r.assocs {
+				keep[a] = struct{}{}
+			}
+		} else {
+			for i, st := range r.state {
+				if st == kept {
+					keep[r.assocs[i]] = struct{}{}
+				}
 			}
 		}
 		s.mu.Unlock()
@@ -251,15 +257,34 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		s.mu.Lock()
 		s.stats.DeliveryFailures++
 		stopping := s.stopping || s.stopCtx.Err() != nil
+		shouldLog := false
+		var suppressed uint64
+		if !stopping {
+			now := time.Now()
+			if s.deliveryLogLast.IsZero() || now.Sub(s.deliveryLogLast) >= diskLimitLogInterval {
+				s.deliveryLogLast = now
+				suppressed = s.deliveryLogSuppr
+				s.deliveryLogSuppr = 0
+				shouldLog = true
+			} else {
+				s.deliveryLogSuppr++
+			}
+		}
 		s.mu.Unlock()
 		if stopping {
 			return false, nil
 		}
-		s.logger.Warn("Tail spool delivery failed, retrying", zap.Uint64("seq", r.seq), zap.Duration("backoff", backoff), zap.Error(err))
+		if shouldLog {
+			s.logger.Warn("Tail spool delivery failed, retrying",
+				zap.Uint64("seq", r.seq),
+				zap.Duration("backoff", backoff),
+				zap.Uint64("suppressed_failures", suppressed),
+				zap.Error(err))
+		}
 		if !s.sleepWithStop(backoff) {
 			return false, nil
 		}
-		backoff = min(2*backoff, 5*time.Second)
+		backoff = min(2*backoff, time.Second)
 		// A consumer may have modified td before failing; start from the
 		// stored bytes again.
 		if td, err = s.readRecord(r); err != nil {

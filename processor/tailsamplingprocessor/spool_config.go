@@ -32,6 +32,12 @@ type SpoolConfig struct {
 	// directory's file system has less free space in bytes. Zero disables
 	// the check.
 	MinFreeDisk int64 `mapstructure:"min_free_disk"`
+	// MaxDiskBytes bounds total on-disk segment bytes held by the spool.
+	// When exceeded, the oldest ready backlog records are dropped (with an
+	// error log) to reclaim space and protect memory/disk; if no ready
+	// backlog remains, new requests are rejected with ErrBackpressure.
+	// Defaults to 10 GiB.
+	MaxDiskBytes int64 `mapstructure:"max_disk_bytes"`
 	// MinDeadlineRemaining refuses requests whose deadline is closer when
 	// they are about to be written, as the client may give up before the
 	// response arrives and retry. Zero only refuses expired requests.
@@ -55,6 +61,9 @@ func (cfg *SpoolConfig) withDefaults() SpoolConfig {
 	}
 	if out.MaxInflightBytes <= 0 {
 		out.MaxInflightBytes = 64 << 20
+	}
+	if out.MaxDiskBytes <= 0 {
+		out.MaxDiskBytes = 10 << 30
 	}
 	return out
 }
@@ -86,6 +95,14 @@ func (cfg *Config) validateSpool() error {
 	}
 	if cfg.Spool.MinFreeDisk < 0 {
 		return errors.New("spool.min_free_disk must not be negative")
+	}
+	if cfg.Spool.MaxDiskBytes < 0 {
+		return errors.New("spool.max_disk_bytes must not be negative")
+	}
+	resolved := cfg.Spool.withDefaults()
+	if resolved.MaxDiskBytes < resolved.SegmentSize {
+		return fmt.Errorf("spool.max_disk_bytes (%d) must be greater than or equal to spool.segment_size (%d)",
+			resolved.MaxDiskBytes, resolved.SegmentSize)
 	}
 	if cfg.Spool.MinDeadlineRemaining < 0 {
 		return errors.New("spool.min_deadline_remaining must not be negative")

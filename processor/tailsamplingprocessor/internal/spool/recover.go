@@ -87,9 +87,14 @@ func (s *Spool) rotate() error {
 }
 
 // sealedLocked syncs a sealed segment once no write is in progress, or
-// removes it if nothing references it.
+// removes it immediately if nothing references it.
 func (s *Spool) sealedLocked(seg *segment) {
 	if seg.writers > 0 {
+		return
+	}
+	if seg.refs == 0 && s.segs[seg.id] == seg {
+		seg.needSync = false
+		s.removeSegmentLocked(seg)
 		return
 	}
 	if seg.needSync {
@@ -98,9 +103,6 @@ func (s *Spool) sealedLocked(seg *segment) {
 		s.background.Add(1)
 		go s.syncSegment(seg)
 		return
-	}
-	if seg.refs == 0 && s.segs[seg.id] == seg {
-		s.removeSegmentLocked(seg)
 	}
 }
 
@@ -132,7 +134,13 @@ func (s *Spool) removeSegmentLocked(seg *segment) {
 			s.fatalLocked("flush WAL before segment removal", logPath(s.cfg.Directory), err, zap.Uint32("segment", seg.id))
 		}
 	}
-	delete(s.segs, seg.id)
+	if _, ok := s.segs[seg.id]; ok {
+		delete(s.segs, seg.id)
+		s.diskBytes -= seg.size
+		if s.diskBytes < 0 {
+			s.diskBytes = 0
+		}
+	}
 	if seg.f != nil {
 		seg.f.Close()
 	}
@@ -509,6 +517,8 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 		}
 		if len(open) > 0 {
 			rec.Refeed = append(rec.Refeed, RefeedRecord{Record: r, Assocs: open, ProcessedPrefix: r.processedPrefix(s.processed)})
+		} else if r.keeps > 0 {
+			r.compactReady()
 		}
 	}
 	// Records to refeed count as unprocessed again.
@@ -540,6 +550,10 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 	}
 	for id := range s.segs {
 		maxID = max(maxID, id)
+	}
+	s.diskBytes = 0
+	for _, seg := range s.segs {
+		s.diskBytes += seg.size
 	}
 	if maxID == math.MaxUint32 {
 		return nil, errors.New("tail spool segment id overflow")
@@ -648,6 +662,7 @@ type checkpointRecord struct {
 	arrival         int64
 	assocs          []Assoc
 	state           []assocState
+	allKept         bool
 	attachedThrough int
 }
 
@@ -667,7 +682,8 @@ func (s *Spool) snapshotLocked() checkpointSnapshot {
 	for _, r := range s.records {
 		cut.records = append(cut.records, checkpointRecord{
 			seq: r.seq, segment: r.seg.id, off: r.off, length: r.length, arrival: r.arrival,
-			assocs: r.assocs, state: slices.Clone(r.state), attachedThrough: r.attachedThrough,
+			assocs: r.assocs, state: slices.Clone(r.state), allKept: r.open == 0 && r.state == nil,
+			attachedThrough: r.attachedThrough,
 		})
 	}
 	return cut
@@ -688,6 +704,14 @@ func (cut checkpointSnapshot) writeTo(w *logWriter) error {
 			if err := w.append(&frame{kind: frameAttached, seq: r.seq, idx: uint32(r.attachedThrough - 1)}); err != nil {
 				return err
 			}
+		}
+		if r.allKept {
+			for i := range r.assocs {
+				if err := w.append(&frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: true}); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		for i, st := range r.state {
 			if st == kept || st == dropped {

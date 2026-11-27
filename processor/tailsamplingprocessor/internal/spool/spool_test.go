@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type spanSink struct {
@@ -233,12 +235,20 @@ func snapshot(s *Spool) (map[uint64][]assocState, []memoEntry) {
 	states := map[uint64][]assocState{}
 	open := map[pcommon.TraceID]bool{}
 	for seq, r := range s.records {
-		st := make([]assocState, len(r.state))
-		for i, a := range r.state {
-			st[i] = a
-			if a == pending || a == unsettled {
-				st[i] = unsettled
-				open[r.assocs[i].ID] = true
+		var st []assocState
+		if r.state == nil && r.open == 0 {
+			st = make([]assocState, len(r.assocs))
+			for i := range st {
+				st[i] = kept
+			}
+		} else {
+			st = make([]assocState, len(r.state))
+			for i, a := range r.state {
+				st[i] = a
+				if a == pending || a == unsettled {
+					st[i] = unsettled
+					open[r.assocs[i].ID] = true
+				}
 			}
 		}
 		states[seq] = st
@@ -907,4 +917,260 @@ func TestFrameLateOutOfBoundsIdxRejected(t *testing.T) {
 
 	_, _, err = Open(testConfig(dir), zap.NewNop(), &spanSink{})
 	require.ErrorIs(t, err, errCorrupt)
+}
+
+func TestMaxDiskBytesDropsOldestReadyBacklogAndCompactsMetadata(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.SegmentBytes = 100
+	cfg.MaxDiskBytes = 350
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	// Register 3 records across 3 segments, each with 2 assocs (1 kept, 1 dropped)
+	// without starting delivery workers so they sit in s.ready.
+	raw := bytes.Repeat([]byte("a"), 110)
+	for i := byte(1); i <= 3; i++ {
+		assocs := []Assoc{{ID: pcommon.TraceID{i, 1}, Resource: 0}, {ID: pcommon.TraceID{i, 2}, Resource: 0}}
+		r, regErr := s.Register(t.Context(), raw, assocs, time.Now(), nil)
+		require.NoError(t, regErr)
+		var pKeep, pDrop Pending
+		s.Begin(r)
+		s.Attach(&pKeep, r, 0)
+		s.Attach(&pDrop, r, 1)
+		s.End(r)
+		s.Decide(&pKeep, assocs[0].ID, true)
+		s.Decide(&pDrop, assocs[1].ID, false)
+
+		// Verify metadata compaction on finishLocked: only the 1 kept assoc remains, state is nil.
+		s.mu.Lock()
+		require.Len(t, r.assocs, 1)
+		require.Equal(t, assocs[0], r.assocs[0])
+		require.Nil(t, r.state)
+		s.mu.Unlock()
+	}
+
+	// Fourth 110-byte record would push diskBytes from 330 to 440 > 350;
+	// spool must drop oldest ready record(s) to reclaim segment space and accept the new record.
+	assocs4 := []Assoc{{ID: pcommon.TraceID{4, 1}, Resource: 0}}
+	r4, err := s.Register(t.Context(), raw, assocs4, time.Now(), nil)
+	require.NoError(t, err)
+	require.NotNil(t, r4)
+	st := s.Stats()
+	require.GreaterOrEqual(t, st.DroppedBacklog, uint64(1))
+	require.GreaterOrEqual(t, st.DroppedBacklogBytes, uint64(len(raw)))
+
+	s.mu.Lock()
+	require.LessOrEqual(t, s.diskBytes, cfg.MaxDiskBytes)
+	s.mu.Unlock()
+}
+
+func TestMaxDiskBytesRejectsWhenNoReadyBacklogRemains(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.SegmentBytes = 100
+	cfg.MaxDiskBytes = 250
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	// Register 2 undecided (pending) records filling 220 bytes; nothing in s.ready.
+	raw := bytes.Repeat([]byte("b"), 110)
+	for i := byte(1); i <= 2; i++ {
+		_, regErr := s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{i}, Resource: 0}}, time.Now(), nil)
+		require.NoError(t, regErr)
+	}
+	// Third 110-byte record exceeds MaxDiskBytes with no ready backlog to evict -> ErrBackpressure.
+	_, err = s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{3}, Resource: 0}}, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.EqualValues(t, 1, s.Stats().RejectedBackpressure)
+}
+
+func TestMaxDiskBytesOversizedRequestDoesNotDropReady(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.SegmentBytes = 100
+	cfg.MaxDiskBytes = 300
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	// Put 1 kept record into s.ready.
+	raw := bytes.Repeat([]byte("a"), 110)
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, pcommon.TraceID{1}, true)
+
+	// A single request larger than MaxDiskBytes must be rejected without wiping s.ready.
+	huge := bytes.Repeat([]byte("z"), 400)
+	_, err = s.Register(t.Context(), huge, []Assoc{{ID: pcommon.TraceID{2}, Resource: 0}}, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.EqualValues(t, 0, s.Stats().DroppedBacklog)
+	require.Equal(t, 1, s.Stats().ReadyRecords)
+}
+
+func TestMaxDiskBytesRotatesUnreferencedActiveSegment(t *testing.T) {
+	for _, syncOnRotate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sync_on_rotate=%v", syncOnRotate), func(t *testing.T) {
+			core, logs := observer.New(zap.ErrorLevel)
+			cfg := testConfig(t.TempDir())
+			cfg.SegmentBytes = 300
+			cfg.MaxDiskBytes = 300
+			cfg.SyncOnRotate = syncOnRotate
+			s, _, err := Open(cfg, zap.New(core), &spanSink{})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+			// Fill s.active near MaxDiskBytes and commit (drop) the record so s.active.refs == 0.
+			raw := bytes.Repeat([]byte("a"), 200)
+			r, err := s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}}, time.Now(), nil)
+			require.NoError(t, err)
+			var p Pending
+			s.Begin(r)
+			s.Attach(&p, r, 0)
+			s.End(r)
+			s.Decide(&p, pcommon.TraceID{1}, false)
+
+			// Next 200-byte record exceeds MaxDiskBytes unless s.active (refs==0) is rotated & reclaimed synchronously.
+			r2, err := s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{2}, Resource: 0}}, time.Now(), nil)
+			require.NoError(t, err)
+			require.NotNil(t, r2)
+			require.EqualValues(t, 0, s.Stats().RejectedBackpressure)
+			require.Empty(t, logs.All())
+
+			// Also verify throttled ERROR logging when no ready backlog remains and disk is full.
+			for range 5 {
+				_, rejErr := s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{3}, Resource: 0}}, time.Now(), nil)
+				require.ErrorIs(t, rejErr, ErrBackpressure)
+			}
+			require.Equal(t, 1, logs.Len(), "disk limit error logs must be throttled")
+		})
+	}
+}
+
+func TestCompactReadyCheckpointReplayAndDeliver(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.CheckpointBytes = 0
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+
+	// Build a real OTLP Traces payload with 2 traces: trace 1 (kept) and trace 2 (dropped).
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	ss := rs.ScopeSpans().AppendEmpty()
+	sp1 := ss.Spans().AppendEmpty()
+	sp1.SetTraceID(pcommon.TraceID{1})
+	sp1.SetSpanID(pcommon.SpanID{1})
+	sp2 := ss.Spans().AppendEmpty()
+	sp2.SetTraceID(pcommon.TraceID{2})
+	sp2.SetSpanID(pcommon.SpanID{2})
+	var m ptrace.ProtoMarshaler
+	raw, err := m.MarshalTraces(td)
+	require.NoError(t, err)
+
+	assocs := []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}, {ID: pcommon.TraceID{2}, Resource: 0}}
+	r, err := s.Register(t.Context(), raw, assocs, time.Now(), nil)
+	require.NoError(t, err)
+	var p1, p2 Pending
+	s.Begin(r)
+	s.Attach(&p1, r, 0)
+	s.Attach(&p2, r, 1)
+	s.End(r)
+	s.Decide(&p1, assocs[0].ID, true)
+	s.Decide(&p2, assocs[1].ID, false)
+
+	// Force a checkpoint snapshot of the compacted ready record, then reopen and deliver.
+	s.mu.Lock()
+	cut := s.snapshotLocked()
+	s.mu.Unlock()
+	tmp := logPath(dir) + ".tmp"
+	w, err := writeSnapshot(tmp, cut)
+	require.NoError(t, err)
+	s.mu.Lock()
+	require.NoError(t, s.installLocked(w, tmp, w.size))
+	s.mu.Unlock()
+	require.NoError(t, s.Stop())
+
+	sink := &spanSink{spans: map[pcommon.SpanID]int{}}
+	s2, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	s2.Start()
+	require.Eventually(t, func() bool {
+		return s2.Stats().Committed == 1 && s2.Stats().Delivered == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, s2.Stop())
+
+	require.Equal(t, map[pcommon.SpanID]int{{1}: 1}, sink.spans)
+}
+
+func TestMaxDiskBytesSkipsPinnedSegmentAndPreservesUnreclaimableReady(t *testing.T) {
+	// 1) When a segment has both a pending record and a ready record, dropping the
+	// ready record would reclaim 0 bytes, so Register must return ErrBackpressure
+	// without wiping s.ready.
+	cfg1 := testConfig(t.TempDir())
+	cfg1.SegmentBytes = 300
+	cfg1.MaxDiskBytes = 300
+	s1, _, err := Open(cfg1, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s1.Stop()) })
+
+	raw120 := bytes.Repeat([]byte("a"), 120)
+	// Record 1: kept (in s.ready), Record 2: still pending in same segment (refs == 2, readyBySeg == 1).
+	r1, err := s1.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p1 Pending
+	s1.Begin(r1)
+	s1.Attach(&p1, r1, 0)
+	s1.End(r1)
+	s1.Decide(&p1, pcommon.TraceID{1}, true)
+
+	_, err = s1.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{2}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+
+	// Record 3 (120 bytes) exceeds 300; seg 1 is NOT reclaimable -> reject without dropping r1.
+	_, err = s1.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{3}, Resource: 0}}, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.EqualValues(t, 0, s1.Stats().DroppedBacklog)
+	require.Equal(t, 1, s1.Stats().ReadyRecords)
+
+	// 2) When seg 1 is pinned by a pending record (or in-flight worker) and seg 2 is
+	// fully ready/reclaimable, eviction must skip seg 1's ready records and drop seg 2.
+	cfg2 := testConfig(t.TempDir())
+	cfg2.SegmentBytes = 250
+	cfg2.MaxDiskBytes = 400
+	s2, _, err := Open(cfg2, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+
+	// seg 1: 1 pending + 1 ready (240 bytes total, pinned)
+	_, err = s2.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{10}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	seg1Ready, err := s2.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{11}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p11 Pending
+	s2.Begin(seg1Ready)
+	s2.Attach(&p11, seg1Ready, 0)
+	s2.End(seg1Ready)
+	s2.Decide(&p11, pcommon.TraceID{11}, true)
+
+	// seg 2: 1 ready (120 bytes, reclaimable)
+	seg2Ready, err := s2.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{12}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p12 Pending
+	s2.Begin(seg2Ready)
+	s2.Attach(&p12, seg2Ready, 0)
+	s2.End(seg2Ready)
+	s2.Decide(&p12, pcommon.TraceID{12}, true)
+
+	// New 120-byte record needs to reclaim seg 2 (120 bytes) while preserving seg1Ready!
+	_, err = s2.Register(t.Context(), raw120, []Assoc{{ID: pcommon.TraceID{13}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, s2.Stats().DroppedBacklog)
+	require.Equal(t, 1, s2.Stats().ReadyRecords)
+	s2.mu.Lock()
+	require.Equal(t, seg1Ready.seq, s2.ready[0].seq, "pinned segment's ready record must be preserved")
+	s2.mu.Unlock()
 }

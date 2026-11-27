@@ -64,6 +64,7 @@ func (tsp *tailSamplingSpanProcessor) startSpool() (*spool.Recovered, error) {
 		// lags the acknowledged requests by as little.
 		MaxUnprocessed:       runtime.NumCPU(),
 		MinFreeDisk:          cfg.MinFreeDisk,
+		MaxDiskBytes:         cfg.MaxDiskBytes,
 		MinDeadlineRemaining: cfg.MinDeadlineRemaining,
 		ReadRetries:          cfg.ReadRetries,
 	}, tsp.logger, tsp.nextConsumer)

@@ -515,6 +515,8 @@ func TestSpoolConfigNegativeValuesRejected(t *testing.T) {
 		{"max_inflight_records", func(s *SpoolConfig) { s.MaxInflightRecords = -1 }},
 		{"max_inflight_bytes", func(s *SpoolConfig) { s.MaxInflightBytes = -1 }},
 		{"min_free_disk", func(s *SpoolConfig) { s.MinFreeDisk = -1 }},
+		{"max_disk_bytes", func(s *SpoolConfig) { s.MaxDiskBytes = -1 }},
+		{"max_disk_bytes_lt_segment_size", func(s *SpoolConfig) { s.SegmentSize = 1024; s.MaxDiskBytes = 512 }},
 		{"min_deadline_remaining", func(s *SpoolConfig) { s.MinDeadlineRemaining = -time.Millisecond }},
 		{"read_retries", func(s *SpoolConfig) { s.ReadRetries = -1 }},
 	}
