@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -1172,5 +1173,122 @@ func TestMaxDiskBytesSkipsPinnedSegmentAndPreservesUnreclaimableReady(t *testing
 	require.Equal(t, 1, s2.Stats().ReadyRecords)
 	s2.mu.Lock()
 	require.Equal(t, seg1Ready.seq, s2.ready[0].seq, "pinned segment's ready record must be preserved")
+	s2.mu.Unlock()
+}
+
+// TestZeroAssocUnflushedCommitReclaimedOnReplay verifies that a 0-association
+// record whose frameCommit had not flushed before a crash is released during
+// replay rather than pinned forever in s.records and subsequent checkpoints.
+func TestZeroAssocUnflushedCommitReclaimedOnReplay(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.SegmentBytes = 256
+	cfg.MaxDiskBytes = 512
+	s1, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+
+	// Register a 0-assoc record: frameRecord is flushed, frameCommit stays buffered.
+	_, err = s1.Register(t.Context(), bytes.Repeat([]byte("z"), 128), nil, time.Now(), nil)
+	require.NoError(t, err)
+
+	// Simulate an abrupt crash before WAL flush by closing fds without s1.Stop().
+	s1.mu.Lock()
+	_ = s1.log.f.Close()
+	for _, seg := range s1.segs {
+		if seg.f != nil {
+			_ = seg.f.Close()
+		}
+	}
+	if s1.lock != nil {
+		_ = s1.lock.Close()
+	}
+	s1.mu.Unlock()
+
+	s2, rec, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	require.Empty(t, rec.Refeed)
+	require.Equal(t, 0, s2.Stats().LiveRecords)
+	require.Equal(t, 0, s2.Stats().ReadyRecords)
+	s2.mu.Lock()
+	require.EqualValues(t, 0, s2.diskBytes)
+	s2.mu.Unlock()
+}
+
+// TestEvictActiveSegmentPreservesBacklogOnRotateFailure verifies that if
+// rotating the active segment fails during disk-limit eviction, acknowledged
+// ready records in that segment are NOT dropped.
+func TestEvictActiveSegmentPreservesBacklogOnRotateFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.SegmentBytes = 1024
+	cfg.MaxDiskBytes = 200
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(dir, "segments"), 0o750)
+		require.NoError(t, s.Stop())
+	})
+
+	r, err := s.Register(t.Context(), bytes.Repeat([]byte("a"), 150), []Assoc{{ID: pcommon.TraceID{1}, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, pcommon.TraceID{1}, true)
+	require.Equal(t, 1, s.Stats().ReadyRecords)
+
+	// Make segments dir read-only so creating the next segment fails.
+	segDir := filepath.Join(dir, "segments")
+	require.NoError(t, os.Chmod(segDir, 0o550))
+	defer func() { _ = os.Chmod(segDir, 0o750) }()
+
+	_, err = s.Register(t.Context(), bytes.Repeat([]byte("b"), 100), []Assoc{{ID: pcommon.TraceID{2}, Resource: 0}}, time.Now(), nil)
+	require.ErrorIs(t, err, ErrBackpressure)
+	require.Equal(t, 1, s.Stats().ReadyRecords, "acknowledged ready record must be preserved when rotation fails")
+	require.EqualValues(t, 0, s.Stats().DroppedBacklog)
+}
+
+// TestReplayCommittedReadyRecordsPreservesOrder verifies that single-pass
+// compaction of s.ready after WAL replay drops committed records and preserves
+// the exact sequence order of surviving ready records.
+func TestReplayCommittedReadyRecordsPreservesOrder(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.SegmentBytes = 4096
+	s1, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+
+	var recs []*Record
+	for i := byte(1); i <= 6; i++ {
+		r, regErr := s1.Register(t.Context(), []byte("payload"), []Assoc{{ID: pcommon.TraceID{i}, Resource: 0}}, time.Now(), nil)
+		require.NoError(t, regErr)
+		var p Pending
+		s1.Begin(r)
+		s1.Attach(&p, r, 0)
+		s1.End(r)
+		s1.Decide(&p, pcommon.TraceID{i}, true)
+		recs = append(recs, r)
+	}
+	// Commit records 1, 2, 4, 5 via WAL frameCommit without starting workers.
+	s1.mu.Lock()
+	for _, idx := range []int{0, 1, 3, 4} {
+		s1.appendLocked(&frame{kind: frameCommit, seq: recs[idx].seq})
+		s1.releaseLocked(recs[idx])
+	}
+	s1.mu.Unlock()
+	require.NoError(t, s1.Stop())
+
+	s2, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	s2.mu.Lock()
+	require.Len(t, s2.ready, 2)
+	require.Equal(t, recs[2].seq, s2.ready[0].seq)
+	require.Equal(t, recs[5].seq, s2.ready[1].seq)
 	s2.mu.Unlock()
 }

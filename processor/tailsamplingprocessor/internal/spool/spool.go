@@ -249,6 +249,11 @@ type Stats struct {
 // ErrStopped is returned when an operation is aborted because the spool is stopping.
 var ErrStopped = errors.New("tail spool is stopped")
 
+// StopDone returns a channel that is closed once BeginStop or Stop is called.
+func (s *Spool) StopDone() <-chan struct{} {
+	return s.stopCtx.Done()
+}
+
 // BeginStop cancels in-flight delivery and recovery retry waits without
 // closing files yet, allowing the processor loop to drain before Stop.
 func (s *Spool) BeginStop() {
@@ -283,7 +288,7 @@ func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 // written, in the order they are registered in the log. On success the spool
 // retains assocs; the caller must not modify its elements.
 func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
-	if len(raw) > math.MaxUint32 {
+	if uint64(len(raw)) > math.MaxUint32 {
 		return nil, fmt.Errorf("tail spool record too large: %d bytes", len(raw))
 	}
 	// Ensure the WAL frameRecord encoding (header + 20 bytes per assoc) fits within maxWALFrameBytes.
@@ -368,6 +373,9 @@ func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, er
 		if err := s.evictReadyForDiskLocked(n); err != nil {
 			return nil, 0, err
 		}
+		if err := s.checkDeadlineLocked(ctx); err != nil {
+			return nil, 0, err
+		}
 	}
 	if s.active.size > 0 && s.active.size+n > s.cfg.SegmentBytes {
 		if err := s.rotate(); err != nil {
@@ -401,6 +409,17 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 		s.maybeLogDiskLimitLocked("Tail spool request exceeds max_disk_bytes, rejecting", incoming, 0, 0, 0)
 		return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
 	}
+	// Retry removing any previously unreferenced sealed segments whose earlier
+	// os.Remove failed before dropping ready backlog.
+	for _, seg := range s.segs {
+		if seg != s.active && seg.refs == 0 && seg.writers == 0 && !seg.syncing {
+			s.removeSegmentLocked(seg)
+		}
+	}
+	if s.diskBytes+incoming <= s.cfg.MaxDiskBytes {
+		return nil
+	}
+
 	// If the active segment already has zero live references and no active
 	// writers, rotate it first so it is reclaimed before dropping ready data.
 	if s.active.size > 0 && s.active.refs == 0 && s.active.writers == 0 {
@@ -447,6 +466,21 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 		planned += seg.size
 	}
 
+	// If the active segment is among dropSegs, create its replacement BEFORE
+	// committing/dropping any ready records so a rotation failure (e.g. ENOSPC
+	// or inode exhaustion) preserves the acknowledged backlog intact.
+	if _, droppingActive := dropSegs[s.active]; droppingActive {
+		if err := s.rotateForEvictionLocked(); err != nil {
+			s.logger.Warn("Failed to rotate active segment before eviction, preserving ready backlog",
+				zap.Uint32("segment", s.active.id), zap.Error(err))
+			s.stats.RejectedBackpressure++
+			s.diskLimitRejected++
+			s.maybeLogDiskLimitLocked("Tail spool disk limit exceeded and active segment rotation failed, rejecting request",
+				incoming, 0, 0, 0)
+			return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
+		}
+	}
+
 	beforeBytes := s.diskBytes
 	var droppedRecs uint64
 	var firstSeq, lastSeq uint64
@@ -474,12 +508,6 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 		s.ready = nil
 	} else {
 		s.ready = keptReady
-	}
-	// If s.active was among dropSegs, its refs are now 0; rotate to reclaim it.
-	if s.diskBytes+incoming > s.cfg.MaxDiskBytes && s.active.size > 0 && s.active.refs == 0 && s.active.writers == 0 {
-		if err := s.rotate(); err != nil {
-			s.logger.Warn("Failed to rotate unreferenced active segment", zap.Uint32("segment", s.active.id), zap.Error(err))
-		}
 	}
 	if droppedRecs > 0 {
 		if len(s.ready) > 0 {

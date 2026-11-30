@@ -111,6 +111,9 @@ func (cfg *Config) validateSpool() error {
 		return errors.New("spool.read_retries must not be negative")
 	}
 	if cfg.BlockOnOverflow {
+		if cfg.NumTraces == 0 {
+			return errors.New("spool with block_on_overflow requires num_traces greater than 0")
+		}
 		// A decided trace only leaves memory once its decision is cached, so
 		// a disabled cache would make waiting for space block forever.
 		if cfg.DecisionCache.SampledCacheSize <= 0 {

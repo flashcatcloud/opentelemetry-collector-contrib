@@ -658,3 +658,46 @@ func TestShutdownDuringRestoreSpoolDoesNotEnterIter(t *testing.T) {
 	require.Equal(t, 1, got[pcommon.SpanID{2}])
 	require.Zero(t, got[pcommon.SpanID{3}])
 }
+
+func TestSpoolEmptyTracesIgnored(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		DecisionWait:     2 * time.Second,
+		NumTraces:        100,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		Spool:            &SpoolConfig{Directory: dir},
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{Name: "always", Type: AlwaysSample},
+		}},
+	}
+	sink := newSpanCounter()
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), sink, cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	// Empty Traces (0 spans) and ResourceSpans with empty ScopeSpans must be ignored.
+	require.NoError(t, p.ConsumeTraces(t.Context(), ptrace.NewTraces()))
+	emptyRS := ptrace.NewTraces()
+	emptyRS.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	require.NoError(t, p.ConsumeTraces(t.Context(), emptyRS))
+
+	sp := p.(*shardedProcessor).shards[0].spool
+	require.EqualValues(t, 0, sp.Stats().Registered)
+	require.Equal(t, 0, sp.Stats().LiveRecords)
+}
+
+func TestSpoolBlockOnOverflowRejectsZeroNumTraces(t *testing.T) {
+	cfg := Config{
+		DecisionWait:     2 * time.Second,
+		NumTraces:        0,
+		BlockOnOverflow:  true,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		DecisionCache: DecisionCacheConfig{
+			SampledCacheSize:    100,
+			NonSampledCacheSize: 100,
+		},
+		Spool: &SpoolConfig{Directory: t.TempDir()},
+	}
+	require.ErrorContains(t, cfg.Validate(), "num_traces")
+}

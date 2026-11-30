@@ -571,6 +571,16 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 	// Spooled requests are registered without going through workChan, which
 	// only signals the shutdown.
 	var spoolWake <-chan struct{}
+	var spoolStop <-chan struct{}
+	if tsp.spool != nil {
+		spoolStop = tsp.spool.StopDone()
+		select {
+		case <-spoolStop:
+			tsp.decisionBatcher.Stop()
+			return false
+		default:
+		}
+	}
 	if tsp.spool != nil && workChan != nil {
 		// Prioritize shutdown over spoolWake/tickChan to avoid racing with a closed workChan.
 		select {
@@ -586,6 +596,9 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 	select {
 	case <-tsp.ctx.Done():
 		// If the context is done then we can't send anything anymore so just exit.
+		return false
+	case <-spoolStop:
+		tsp.decisionBatcher.Stop()
 		return false
 	case batch, ok := <-workChan:
 		// No more traces to process as we are shutting down. Clear the queue and make decisions for all batches based on the current data.
@@ -634,7 +647,9 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 
 			_, ok = tsp.idToTrace[trace.id]
 			if !ok && uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
-				tsp.waitForSpace(tickChan)
+				if !tsp.waitForSpace(tickChan) {
+					return false
+				}
 			}
 
 			tsp.processTrace(trace.id, trace.rss, trace.spanCount, trace.hasRoot)
@@ -692,22 +707,25 @@ func (tsp *tailSamplingSpanProcessor) processCachedTrace(traceID pcommon.TraceID
 
 // waitForSpace blocks until space is available. Depending on configuration,
 // this might immediately drop data or wait until the sampler tick frees space.
-func (tsp *tailSamplingSpanProcessor) waitForSpace(tickChan <-chan time.Time) {
+// It returns false if interrupted by shutdown before space became available.
+func (tsp *tailSamplingSpanProcessor) waitForSpace(tickChan <-chan time.Time) bool {
 	if tsp.blockOnOverflow {
 		// Ticks are not guaranteed to drop data, since they may process an
 		// empty batch. We loop until we have space for a new trace.
 		for uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
 			// Recursively iter with a nil workChan to wait for space.
-			tsp.iter(tickChan, nil)
+			if !tsp.iter(tickChan, nil) {
+				return false
+			}
 		}
-		return
+		return true
 	}
 
 	front := tsp.deleteTraceQueue.Front()
 	if front == nil {
 		// This should be impossible.
 		tsp.logger.Error("deleteTraceQueue is empty, but we're waiting for space. This is a bug!")
-		return
+		return true
 	}
 	if td, ok := tsp.idToTrace[front.Value.(pcommon.TraceID)]; ok && tsp.spool != nil {
 		tsp.spool.Evict(&td.spooled, front.Value.(pcommon.TraceID))
@@ -717,6 +735,7 @@ func (tsp *tailSamplingSpanProcessor) waitForSpace(tickChan <-chan time.Time) {
 		// queue. Drop the element to avoid an infinite loop.
 		tsp.deleteTraceQueue.Remove(front)
 	}
+	return true
 }
 
 // evaluateDropPolicies evaluates the drop-policy prefix of tsp.policies

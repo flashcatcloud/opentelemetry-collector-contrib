@@ -68,6 +68,19 @@ func (s *Spool) openSegmentLocked(id uint32) (*segment, error) {
 
 func (s *Spool) rotate() error {
 	old := s.active
+	if err := s.rotateForEvictionLocked(); err != nil {
+		return err
+	}
+	old.needSync = s.cfg.SyncOnRotate
+	s.sealedLocked(old)
+	return nil
+}
+
+// rotateForEvictionLocked opens the next empty segment and switches s.active
+// without starting background fsync on the old segment, used when the caller
+// is about to drop every remaining record in the old segment immediately.
+func (s *Spool) rotateForEvictionLocked() error {
+	old := s.active
 	if old.id == math.MaxUint32 {
 		return errors.New("tail spool segment id overflow")
 	}
@@ -81,8 +94,6 @@ func (s *Spool) rotate() error {
 		return fmt.Errorf("segment %d already has data", seg.id)
 	}
 	s.active = seg
-	old.needSync = s.cfg.SyncOnRotate
-	s.sealedLocked(old)
 	return nil
 }
 
@@ -134,18 +145,20 @@ func (s *Spool) removeSegmentLocked(seg *segment) {
 			s.fatalLocked("flush WAL before segment removal", logPath(s.cfg.Directory), err, zap.Uint32("segment", seg.id))
 		}
 	}
+	if seg.f != nil {
+		_ = seg.f.Close()
+		seg.f = nil
+	}
+	if err := os.Remove(segmentPath(s.cfg.Directory, seg.id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.logger.Warn("Failed to remove tail spool segment", zap.Uint32("segment", seg.id), zap.Error(err))
+		return
+	}
 	if _, ok := s.segs[seg.id]; ok {
 		delete(s.segs, seg.id)
 		s.diskBytes -= seg.size
 		if s.diskBytes < 0 {
 			s.diskBytes = 0
 		}
-	}
-	if seg.f != nil {
-		seg.f.Close()
-	}
-	if err := os.Remove(segmentPath(s.cfg.Directory, seg.id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.logger.Warn("Failed to remove tail spool segment", zap.Uint32("segment", seg.id), zap.Error(err))
 	}
 }
 
@@ -349,7 +362,6 @@ func (rp *replay) apply(f frame) error {
 		s.settleLocked(r, i, f.keep)
 	case frameCommit:
 		if r := rp.record(f.seq); r != nil {
-			s.ready = slices.DeleteFunc(s.ready, func(x *Record) bool { return x == r })
 			s.releaseLocked(r)
 		}
 	case frameMemo:
@@ -506,6 +518,10 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 		}
 	}
 
+	// Compact s.ready in a single O(N) pass after replay instead of deleting
+	// per frameCommit (which would be O(N^2) on large backlogs).
+	s.ready = slices.DeleteFunc(s.ready, func(x *Record) bool { return x.done })
+
 	rec := &Recovered{Memo: s.memo.entries()}
 	for _, r := range s.sortedRecordsLocked() {
 		var open []int
@@ -519,6 +535,11 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 			rec.Refeed = append(rec.Refeed, RefeedRecord{Record: r, Assocs: open, ProcessedPrefix: r.processedPrefix(s.processed)})
 		} else if r.keeps > 0 {
 			r.compactReady()
+		} else {
+			// Zero-association or all-dropped record whose frameCommit had not
+			// flushed before shutdown: release now so it is not persisted into
+			// the new snapshot and does not pin its segment forever.
+			s.releaseLocked(r)
 		}
 	}
 	// Records to refeed count as unprocessed again.
