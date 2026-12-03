@@ -75,7 +75,9 @@ func (s *Spool) Stop() error {
 	err := s.log.flush()
 	s.log.f.Close()
 	for _, seg := range s.segs {
-		seg.f.Close()
+		if seg.f != nil {
+			seg.f.Close()
+		}
 	}
 	if s.lock != nil {
 		s.lock.Close()
@@ -223,6 +225,62 @@ func (s *Spool) commitUnreadableLocked(r *Record, err error) error {
 	return nil
 }
 
+// allPermanent reports whether err represents only permanent failures.
+// A multi-error from fanout consumers that mixes a permanent error with a
+// transient error returns false so the transiently failing destination is
+// still retried.
+func allPermanent(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		hasErr := false
+		for _, sub := range joined.Unwrap() {
+			if sub != nil {
+				hasErr = true
+				if !allPermanent(sub) {
+					return false
+				}
+			}
+		}
+		return hasErr
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		if !consumererror.IsPermanent(inner) {
+			return consumererror.IsPermanent(err)
+		}
+		return allPermanent(inner)
+	}
+	return consumererror.IsPermanent(err)
+}
+
+// isMultiError reports whether err is a joined multi-error containing more
+// than one non-nil error (e.g., from a fanout consumer).
+func isMultiError(err error) bool {
+	for err != nil {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			var single error
+			nonNil := 0
+			for _, sub := range joined.Unwrap() {
+				if sub != nil {
+					nonNil++
+					single = sub
+				}
+			}
+			if nonNil > 1 {
+				return true
+			}
+			if nonNil == 1 {
+				err = single
+				continue
+			}
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // deliver reads the record, keeps the spans of kept traces and hands them to
 // the next consumer, retrying until it succeeds or the spool stops. It
 // reports whether the record was delivered, or the error that prevented
@@ -236,6 +294,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		return false, err
 	}
 	spans := filterKept(td, keep)
+	var partialBase *ptrace.Traces
 	backoff := 50 * time.Millisecond
 	for {
 		err := s.next.ConsumeTraces(s.stopCtx, td)
@@ -246,13 +305,29 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			s.mu.Unlock()
 			return true, nil
 		}
-		if consumererror.IsPermanent(err) {
+		if allPermanent(err) {
 			s.mu.Lock()
 			s.stats.DeliveryFailures++
 			s.mu.Unlock()
 			s.logger.Error("Tail spool delivery permanently rejected, dropping record",
 				zap.Uint64("seq", r.seq), zap.Int("spans", spans), zap.Error(err))
 			return true, nil
+		}
+		if !isMultiError(err) {
+			var partial consumererror.Traces
+			if errors.As(err, &partial) {
+				remaining := partial.Data()
+				if remaining.SpanCount() == 0 {
+					s.mu.Lock()
+					s.stats.Delivered++
+					s.stats.DeliveredSpans += uint64(spans)
+					s.mu.Unlock()
+					return true, nil
+				}
+				cloned := ptrace.NewTraces()
+				remaining.CopyTo(cloned)
+				partialBase = &cloned
+			}
 		}
 		s.mu.Lock()
 		s.stats.DeliveryFailures++
@@ -285,12 +360,17 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			return false, nil
 		}
 		backoff = min(2*backoff, time.Second)
-		// A consumer may have modified td before failing; start from the
-		// stored bytes again.
-		if td, err = s.readRecord(r); err != nil {
-			return false, err
+		if partialBase != nil {
+			td = ptrace.NewTraces()
+			partialBase.CopyTo(td)
+		} else {
+			// A consumer may have modified td before failing; start from the
+			// stored bytes again.
+			if td, err = s.readRecord(r); err != nil {
+				return false, err
+			}
+			spans = filterKept(td, keep)
 		}
-		spans = filterKept(td, keep)
 	}
 }
 

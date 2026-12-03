@@ -12,6 +12,8 @@ import (
 	"syscall"
 )
 
+const spoolLockSupported = true
+
 // lockDir takes an exclusive lock on dir, which the OS releases when the
 // process exits.
 func lockDir(dir string) (*os.File, error) {

@@ -24,23 +24,30 @@ import (
 )
 
 type segment struct {
-	id uint32
-	f  *os.File
+	id      uint32
+	path    string
+	f       *os.File
+	missing bool
 	// size includes the space reserved by writes still in progress.
 	size int64
 	refs int
 	// writers counts Register calls writing into the segment outside the
-	// lock. A sealed segment is synced and removed only once they are done.
+	// lock. A sealed segment is synced, closed, and removed only once they are done.
 	writers  int
 	needSync bool
 	syncing  bool
 }
 
 func readSegment(seg *segment, buf []byte, off int64) (int, error) {
-	if seg.f == nil {
+	if seg.missing || seg.path == "" {
 		return 0, fmt.Errorf("segment %d is missing", seg.id)
 	}
-	return seg.f.ReadAt(buf, off)
+	f, err := os.Open(seg.path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return f.ReadAt(buf, off)
 }
 
 func writeSegment(seg *segment, buf []byte, off int64) (int, error) {
@@ -52,7 +59,8 @@ func segmentPath(dir string, id uint32) string {
 }
 
 func (s *Spool) openSegmentLocked(id uint32) (*segment, error) {
-	f, err := os.OpenFile(segmentPath(s.cfg.Directory, id), os.O_CREATE|os.O_RDWR, 0o640)
+	path := segmentPath(s.cfg.Directory, id)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o640)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +69,7 @@ func (s *Spool) openSegmentLocked(id uint32) (*segment, error) {
 		f.Close()
 		return nil, err
 	}
-	seg := &segment{id: id, f: f, size: info.Size()}
+	seg := &segment{id: id, path: path, f: f, size: info.Size()}
 	s.segs[id] = seg
 	return seg, nil
 }
@@ -115,6 +123,12 @@ func (s *Spool) sealedLocked(seg *segment) {
 		go s.syncSegment(seg)
 		return
 	}
+	// Sealed segment has no writers and no pending sync: close its write FD
+	// so live backlog segments do not exhaust file descriptors.
+	if seg.f != nil {
+		_ = seg.f.Close()
+		seg.f = nil
+	}
 }
 
 // syncSegment fsyncs a sealed segment, which is no longer written.
@@ -129,6 +143,11 @@ func (s *Spool) syncSegment(seg *segment) {
 	}
 	if seg.refs == 0 && s.segs[seg.id] == seg {
 		s.removeSegmentLocked(seg)
+		return
+	}
+	if seg.f != nil {
+		_ = seg.f.Close()
+		seg.f = nil
 	}
 }
 
@@ -490,23 +509,20 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 			delete(s.segs, id)
 			continue
 		}
-		f, err := os.OpenFile(segmentPath(s.cfg.Directory, id), os.O_RDWR, 0)
+		seg.path = segmentPath(s.cfg.Directory, id)
+		info, err := os.Stat(seg.path)
 		if errors.Is(err, os.ErrNotExist) {
+			seg.missing = true
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("open segment %d: %w", id, err)
+			return nil, fmt.Errorf("stat segment %d: %w", id, err)
 		}
-		info, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		seg.f, seg.size = f, info.Size()
+		seg.size = info.Size()
 	}
 	for _, r := range s.sortedRecordsLocked() {
 		var readErr error
-		if r.seg.f == nil {
+		if r.seg.missing {
 			readErr = fmt.Errorf("segment %d is missing", r.seg.id)
 		} else if r.off < 0 || r.off > r.seg.size || int64(r.length) > r.seg.size-r.off {
 			readErr = fmt.Errorf("record %d extends past segment %d", r.seq, r.seg.id)

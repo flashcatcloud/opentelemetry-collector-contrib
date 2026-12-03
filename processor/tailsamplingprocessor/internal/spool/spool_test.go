@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
+
 package spool
 
 import (
@@ -127,7 +129,9 @@ func crash(s *Spool) {
 	defer s.mu.Unlock()
 	s.log.f.Close()
 	for _, seg := range s.segs {
-		seg.f.Close()
+		if seg.f != nil {
+			seg.f.Close()
+		}
 	}
 	s.lock.Close()
 }
@@ -885,19 +889,11 @@ func TestRegisterRejectsOversizedAssocsFrame(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Stop()) })
 
-	// Too many associations to fit in maxWALFrameBytes must be rejected before writing.
+	// Too many associations to fit in maxWALFrameBytes must be rejected permanently before writing.
 	assocs := make([]Assoc, (maxWALFrameBytes/20)+1)
 	_, err = s.Register(t.Context(), []byte("x"), assocs, time.Now(), nil)
 	require.ErrorContains(t, err, "too many associations")
-}
-
-func TestCalcFreeBytesSignedAndOverflow(t *testing.T) {
-	// FreeBSD signed negative Bavail when root reserved blocks are used must fail-closed to 0.
-	require.EqualValues(t, 0, calcFreeBytes(int64(-1), int64(4096)))
-	require.EqualValues(t, 0, calcFreeBytes(int64(100), int64(-4096)))
-	require.EqualValues(t, 0, calcFreeBytes(uint64(100), int32(0)))
-	require.EqualValues(t, math.MaxInt64, calcFreeBytes(uint64(math.MaxUint64), uint64(4096)))
-	require.EqualValues(t, 40960, calcFreeBytes(uint64(10), int64(4096)))
+	require.True(t, consumererror.IsPermanent(err))
 }
 
 func TestFrameLateOutOfBoundsIdxRejected(t *testing.T) {
@@ -1004,10 +1000,11 @@ func TestMaxDiskBytesOversizedRequestDoesNotDropReady(t *testing.T) {
 	s.End(r)
 	s.Decide(&p, pcommon.TraceID{1}, true)
 
-	// A single request larger than MaxDiskBytes must be rejected without wiping s.ready.
+	// A single request larger than MaxDiskBytes must be permanently rejected without wiping s.ready.
 	huge := bytes.Repeat([]byte("z"), 400)
 	_, err = s.Register(t.Context(), huge, []Assoc{{ID: pcommon.TraceID{2}, Resource: 0}}, time.Now(), nil)
-	require.ErrorIs(t, err, ErrBackpressure)
+	require.ErrorIs(t, err, ErrRecordTooLarge)
+	require.True(t, consumererror.IsPermanent(err))
 	require.EqualValues(t, 0, s.Stats().DroppedBacklog)
 	require.Equal(t, 1, s.Stats().ReadyRecords)
 }
@@ -1291,4 +1288,172 @@ func TestReplayCommittedReadyRecordsPreservesOrder(t *testing.T) {
 	require.Equal(t, recs[2].seq, s2.ready[0].seq)
 	require.Equal(t, recs[5].seq, s2.ready[1].seq)
 	s2.mu.Unlock()
+}
+
+type funcSink struct {
+	fn func(context.Context, ptrace.Traces) error
+}
+
+func (*funcSink) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+
+func (f *funcSink) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
+	return f.fn(ctx, td)
+}
+
+func marshalTraces(t *testing.T, td ptrace.Traces) []byte {
+	t.Helper()
+	var m ptrace.ProtoMarshaler
+	raw, err := m.MarshalTraces(td)
+	require.NoError(t, err)
+	return raw
+}
+
+func TestDeliverMixedPermanentAndTransientRetries(t *testing.T) {
+	var attempts atomic.Int32
+	delivered := make(chan struct{})
+	sink := &funcSink{fn: func(_ context.Context, _ ptrace.Traces) error {
+		if attempts.Add(1) == 1 {
+			// Simulate fanout consumer joining one permanent error and one transient error.
+			return errors.Join(consumererror.NewPermanent(errors.New("bad exporter")), errors.New("temporary outage"))
+		}
+		close(delivered)
+		return nil
+	}}
+
+	cfg := testConfig(t.TempDir())
+	s, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	tid := pcommon.TraceID{9}
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{1})
+	raw := marshalTraces(t, td)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	select {
+	case <-delivered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for retry after mixed permanent+transient error")
+	}
+	require.GreaterOrEqual(t, attempts.Load(), int32(2))
+	require.Eventually(t, func() bool { return s.Stats().Delivered == 1 }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestDeliverPartialTracesRetriesRemainingOnly(t *testing.T) {
+	var seenCounts []int
+	var mu sync.Mutex
+	delivered := make(chan struct{})
+	sink := &funcSink{fn: func(_ context.Context, td ptrace.Traces) error {
+		mu.Lock()
+		attempt := len(seenCounts) + 1
+		seenCounts = append(seenCounts, td.SpanCount())
+		mu.Unlock()
+		if attempt == 1 {
+			// Simulate exporter accepting the first span and returning only the second span as failed.
+			rem := ptrace.NewTraces()
+			sp := rem.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID(pcommon.TraceID{10})
+			sp.SetSpanID(pcommon.SpanID{2})
+			return consumererror.NewTraces(errors.New("partial failure"), rem)
+		}
+		close(delivered)
+		return nil
+	}}
+
+	cfg := testConfig(t.TempDir())
+	s, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	tid := pcommon.TraceID{10}
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	sp1 := ss.Spans().AppendEmpty()
+	sp1.SetTraceID(tid)
+	sp1.SetSpanID(pcommon.SpanID{1})
+	sp2 := ss.Spans().AppendEmpty()
+	sp2.SetTraceID(tid)
+	sp2.SetSpanID(pcommon.SpanID{2})
+	raw := marshalTraces(t, td)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid, Resource: 0}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	select {
+	case <-delivered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for partial retry delivery")
+	}
+	mu.Lock()
+	require.Equal(t, []int{2, 1}, seenCounts)
+	mu.Unlock()
+}
+
+func TestSealedSegmentsCloseFDsAndRecoverWithoutOpenFDs(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.SegmentBytes = 100
+	s1, _, err := Open(cfg, zap.NewNop(), &spanSink{})
+	require.NoError(t, err)
+
+	// Write 3 records across 3 segments without starting delivery workers so all segments remain live.
+	for i := byte(1); i <= 3; i++ {
+		tid := pcommon.TraceID{i}
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(tid)
+		sp.SetSpanID(pcommon.SpanID{i})
+		sp.Attributes().PutStr("pad", string(bytes.Repeat([]byte("x"), 120)))
+		raw := marshalTraces(t, td)
+		r, regErr := s1.Register(t.Context(), raw, []Assoc{{ID: tid, Resource: 0}}, time.Now(), nil)
+		require.NoError(t, regErr)
+		var p Pending
+		s1.Begin(r)
+		s1.Attach(&p, r, 0)
+		s1.End(r)
+		s1.Decide(&p, tid, true)
+	}
+
+	s1.mu.Lock()
+	require.GreaterOrEqual(t, len(s1.segs), 3)
+	for _, seg := range s1.segs {
+		if seg != s1.active {
+			require.Nil(t, seg.f, "sealed segment %d must not keep write FD open", seg.id)
+		}
+	}
+	s1.mu.Unlock()
+	require.NoError(t, s1.Stop())
+
+	// Reopen and verify recovered sealed segments hold no open FDs yet can still be delivered.
+	sink := &spanSink{spans: make(map[pcommon.SpanID]int)}
+	s2, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	s2.mu.Lock()
+	for _, seg := range s2.segs {
+		if seg != s2.active {
+			require.Nil(t, seg.f, "recovered sealed segment %d must not hold open FD", seg.id)
+		}
+	}
+	s2.mu.Unlock()
+
+	s2.Start()
+	require.Eventually(t, func() bool { return s2.Stats().Delivered == 3 }, 5*time.Second, 10*time.Millisecond)
 }

@@ -26,7 +26,15 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --targets)  TARGETS="$2"; shift 2 ;;
+    --targets)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Option --targets requires a non-empty argument" >&2
+        usage
+        exit 1
+      fi
+      TARGETS="$2"
+      shift 2
+      ;;
     --debug)    LDFLAGS=""; shift ;;
     --tar)      MAKE_TAR=1; shift ;;
     --skip-gen) SKIP_GEN=1; shift ;;
@@ -42,10 +50,24 @@ if [[ "$SKIP_GEN" -eq 0 ]]; then
   make genotelcontribcol
 fi
 
+read -r -a TARGET_LIST <<< "$TARGETS"
+if [[ "${#TARGET_LIST[@]}" -eq 0 ]]; then
+  echo "No build targets specified" >&2
+  exit 1
+fi
+
 BUILT=()
-for target in $TARGETS; do
+for target in "${TARGET_LIST[@]}"; do
+  if [[ "$target" != */* || "$target" == */*/* ]]; then
+    echo "Invalid target format (expected <os>/<arch>): $target" >&2
+    exit 1
+  fi
   os="${target%/*}"
   arch="${target#*/}"
+  if [[ -z "$os" || -z "$arch" ]]; then
+    echo "Invalid target format (expected <os>/<arch>): $target" >&2
+    exit 1
+  fi
   ext=""
   [[ "$os" == "windows" ]] && ext=".exe"
   out="bin/otelcontribcol_${os}_${arch}${ext}"
@@ -66,7 +88,9 @@ done
 
 echo "==> Verifying artifacts..."
 ls -lh "${BUILT[@]}"
-file "${BUILT[@]}"
+if command -v file >/dev/null 2>&1; then
+  file "${BUILT[@]}"
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then
   SHA_CMD=(sha256sum)

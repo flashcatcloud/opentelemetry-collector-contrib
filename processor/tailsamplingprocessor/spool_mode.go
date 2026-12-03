@@ -93,10 +93,21 @@ func (tsp *tailSamplingSpanProcessor) consumeSpooled(ctx context.Context, td ptr
 		return nil
 	}
 
-	// Splitting moves the spans out of td.
+	// Acquire a queue slot and verify cheap admission gates before marshaling,
+	// mutating td, or running policy folding.
+	adm, err := tsp.spool.Admit(ctx)
+	if err != nil {
+		return err
+	}
+	defer adm.Release()
+
+	// Marshal before splitting, since splitting moves the spans out of td.
 	var m ptrace.ProtoMarshaler
 	data, err := m.MarshalTraces(td)
 	if err != nil {
+		return err
+	}
+	if err := tsp.spool.CheckSize(len(data)); err != nil {
 		return err
 	}
 	var assocs []spool.Assoc
@@ -111,7 +122,7 @@ func (tsp *tailSamplingSpanProcessor) consumeSpooled(ctx context.Context, td ptr
 	if len(assocs) == 0 {
 		return nil
 	}
-	_, err = tsp.spool.Register(ctx, data, assocs, time.Now(), batches)
+	_, err = tsp.spool.RegisterAdmitted(ctx, adm, data, assocs, time.Now(), batches)
 	return err
 }
 

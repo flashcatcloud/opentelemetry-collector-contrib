@@ -316,3 +316,17 @@ func TestValidateLocaleUnsupported(t *testing.T) {
 	err := ValidateLocale("foo-bar")
 	require.ErrorContains(t, err, "unsupported locale 'foo-bar'")
 }
+
+func TestStrptimeParserParseUnadjusted(t *testing.T) {
+	p, err := NewStrptimeParser("%b %d %H:%M:%S")
+	require.NoError(t, err)
+
+	got, err := p.ParseUnadjusted("Jan 02 15:04:05", time.UTC, "")
+	require.NoError(t, err)
+	assert.Equal(t, 0, got.Year())
+	assert.Equal(t, time.January, got.Month())
+	assert.Equal(t, 2, got.Day())
+	assert.Equal(t, 15, got.Hour())
+	assert.Equal(t, 4, got.Minute())
+	assert.Equal(t, 5, got.Second())
+}

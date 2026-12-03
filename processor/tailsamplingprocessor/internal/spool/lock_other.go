@@ -10,6 +10,8 @@ import (
 	"os"
 )
 
+const spoolLockSupported = false
+
 // lockDir rejects unsupported platforms rather than running without a lock.
 func lockDir(string) (*os.File, error) {
 	return nil, errors.New("tail spool directory locking is not supported on this platform")

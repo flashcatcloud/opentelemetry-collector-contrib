@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
+
 package tailsamplingprocessor
 
 import (

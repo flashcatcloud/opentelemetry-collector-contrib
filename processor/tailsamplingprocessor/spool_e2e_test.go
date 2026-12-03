@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
+
 package tailsamplingprocessor
 
 import (
@@ -700,4 +702,105 @@ func TestSpoolBlockOnOverflowRejectsZeroNumTraces(t *testing.T) {
 		Spool: &SpoolConfig{Directory: t.TempDir()},
 	}
 	require.ErrorContains(t, cfg.Validate(), "num_traces")
+}
+
+func TestSpoolBackpressureDoesNotMutateInputTraces(t *testing.T) {
+	cfg := Config{
+		DecisionWait:     2 * time.Second,
+		NumTraces:        100,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{Name: "always", Type: AlwaysSample},
+		}},
+		Spool: &SpoolConfig{
+			Directory:   t.TempDir(),
+			MinFreeDisk: 1 << 60, // Guaranteed to trigger ErrBackpressure in Admit.
+		},
+	}
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	tid := pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	sid := pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(tid)
+	sp.SetSpanID(sid)
+	sp.SetName("keep-me")
+
+	err = p.ConsumeTraces(t.Context(), td)
+	require.ErrorIs(t, err, spool.ErrBackpressure)
+	// Input trace spans must remain intact when rejected before registration.
+	require.Equal(t, 1, td.SpanCount())
+	got := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	require.Equal(t, tid, got.TraceID())
+	require.Equal(t, sid, got.SpanID())
+	require.Equal(t, "keep-me", got.Name())
+}
+
+func TestSpoolEvictedTraceIDReentryNotDecidedEarlyByStaleBatch(t *testing.T) {
+	var c testTSPController
+	cfg := Config{
+		DecisionWait:     2 * time.Second,
+		NumTraces:        1,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{
+				Name:          "err",
+				Type:          StatusCode,
+				StatusCodeCfg: StatusCodeCfg{StatusCodes: []string{"ERROR"}},
+			},
+		}},
+		Spool:   &SpoolConfig{Directory: t.TempDir()},
+		Options: []Option{withManualTicks(&c)},
+	}
+	sink := newSpanCounter()
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), sink, cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	mkSpan := func(tid pcommon.TraceID, sid byte, isErr bool) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(tid)
+		sp.SetSpanID(pcommon.SpanID{sid})
+		if isErr {
+			sp.Status().SetCode(ptrace.StatusCodeError)
+		}
+		return td
+	}
+
+	tidA := pcommon.TraceID{0xA}
+	tidB := pcommon.TraceID{0xB}
+
+	// Tick 0: A enters (scheduled for batch 0+2=2).
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(tidA, 1, false)))
+	waitSpoolTaken(t, p)
+
+	// Advance 1 tick so B and the re-entering A belong to batch 1+2=3, while stale A was in batch 2.
+	c.waitForTick()
+
+	// B evicts A (NumTraces=1); then A re-enters with an OK span.
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(tidB, 2, false)))
+	waitSpoolTaken(t, p)
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(tidA, 3, false)))
+	waitSpoolTaken(t, p)
+
+	// Tick 2 fires: stale batch for old A must NOT decide the new A early!
+	c.waitForTick()
+
+	// Now an ERROR span for the new A arrives before batch 3 fires.
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkSpan(tidA, 4, true)))
+	waitSpoolTaken(t, p)
+
+	// Advance ticks so batch 3 decides the new A as sampled.
+	c.waitForTick()
+	c.waitForTick()
+	require.Eventually(t, func() bool {
+		spans, _ := sink.snapshot()
+		return len(spans) == 2
+	}, 5*time.Second, 10*time.Millisecond)
 }

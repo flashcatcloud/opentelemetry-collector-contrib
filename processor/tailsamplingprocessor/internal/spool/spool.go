@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.uber.org/zap"
 )
@@ -82,6 +83,10 @@ func (cfg Config) cacheKey(keep bool) func(pcommon.TraceID) uint64 {
 // ErrBackpressure is returned by Register while the disk is short of free
 // space. The request was not registered and may be retried.
 var ErrBackpressure = errors.New("tail spool is over its limits")
+
+// ErrRecordTooLarge is wrapped in a permanent consumer error when a single
+// request can never fit in the spool regardless of backlog or retries.
+var ErrRecordTooLarge = errors.New("tail spool record exceeds maximum size")
 
 type assocState uint8
 
@@ -276,6 +281,92 @@ func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 	os.Exit(1)
 }
 
+// Admission holds a reserved queue slot obtained from Admit before the caller
+// marshals or evaluates a request. Callers must pass it to RegisterAdmitted or
+// call Release on early return.
+type Admission struct {
+	spool *Spool
+	held  bool
+}
+
+// Release returns the reserved queue slot if it was not consumed by
+// RegisterAdmitted.
+func (a *Admission) Release() {
+	if a == nil || !a.held {
+		return
+	}
+	a.held = false
+	a.spool.mu.Lock()
+	a.spool.freeRoomLocked()
+	a.spool.mu.Unlock()
+}
+
+// Admit acquires a queue slot and checks cheap admission gates (stopping,
+// deadline, checkpoint tail limit, free disk space) before the caller
+// serializes or mutates a request.
+func (s *Spool) Admit(ctx context.Context) (*Admission, error) {
+	if err := s.waitForRoom(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.stopping {
+		s.freeRoomLocked()
+		s.mu.Unlock()
+		return nil, ErrStopped
+	}
+	if err := s.admitLocked(ctx); err != nil {
+		s.freeRoomLocked()
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	return &Admission{spool: s, held: true}, nil
+}
+
+// CheckSize rejects a single serialized request that can never fit within the
+// spool's hard size limits (uint32 record length or configured max_disk_bytes).
+func (s *Spool) CheckSize(rawLen int) error {
+	if uint64(rawLen) > math.MaxUint32 {
+		return consumererror.NewPermanent(fmt.Errorf("%w: tail spool record too large: %d bytes", ErrRecordTooLarge, rawLen))
+	}
+	if s.cfg.MaxDiskBytes > 0 && int64(rawLen) > s.cfg.MaxDiskBytes {
+		s.mu.Lock()
+		s.stats.RejectedBackpressure++
+		s.diskLimitRejected++
+		s.maybeLogDiskLimitLocked("Tail spool request exceeds max_disk_bytes, rejecting", int64(rawLen), 0, 0, 0)
+		s.mu.Unlock()
+		return consumererror.NewPermanent(fmt.Errorf("%w: request %d bytes exceeds max_disk_bytes %d", ErrRecordTooLarge, rawLen, s.cfg.MaxDiskBytes))
+	}
+	return nil
+}
+
+// RegisterAdmitted registers a request using a queue slot previously acquired
+// via Admit. It always takes ownership of adm (releasing the slot on failure).
+func (s *Spool) RegisterAdmitted(ctx context.Context, adm *Admission, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
+	if adm == nil || !adm.held || adm.spool != s {
+		return s.Register(ctx, raw, assocs, arrival, payload)
+	}
+	adm.held = false
+	if err := s.checkRecordLimits(raw, assocs); err != nil {
+		s.mu.Lock()
+		s.freeRoomLocked()
+		s.mu.Unlock()
+		return nil, err
+	}
+	return s.registerWithRoom(ctx, raw, assocs, arrival, payload)
+}
+
+func (s *Spool) checkRecordLimits(raw []byte, assocs []Assoc) error {
+	if uint64(len(raw)) > math.MaxUint32 {
+		return consumererror.NewPermanent(fmt.Errorf("%w: tail spool record too large: %d bytes", ErrRecordTooLarge, len(raw)))
+	}
+	// Ensure the WAL frameRecord encoding (header + 20 bytes per assoc) fits within maxWALFrameBytes.
+	if int64(len(assocs)) > (maxWALFrameBytes-64)/20 {
+		return consumererror.NewPermanent(fmt.Errorf("%w: tail spool record has too many associations: %d", ErrRecordTooLarge, len(assocs)))
+	}
+	return nil
+}
+
 // Register waits until fewer than MaxUnprocessed records wait for the
 // processor, appends raw and registers its associations, then queues the
 // record for the processor with payload, which Next returns. The request may
@@ -288,16 +379,16 @@ func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 // written, in the order they are registered in the log. On success the spool
 // retains assocs; the caller must not modify its elements.
 func (s *Spool) Register(ctx context.Context, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
-	if uint64(len(raw)) > math.MaxUint32 {
-		return nil, fmt.Errorf("tail spool record too large: %d bytes", len(raw))
-	}
-	// Ensure the WAL frameRecord encoding (header + 20 bytes per assoc) fits within maxWALFrameBytes.
-	if int64(len(assocs)) > (maxWALFrameBytes-64)/20 {
-		return nil, fmt.Errorf("tail spool record has too many associations: %d", len(assocs))
+	if err := s.checkRecordLimits(raw, assocs); err != nil {
+		return nil, err
 	}
 	if err := s.waitForRoom(ctx); err != nil {
 		return nil, err
 	}
+	return s.registerWithRoom(ctx, raw, assocs, arrival, payload)
+}
+
+func (s *Spool) registerWithRoom(ctx context.Context, raw []byte, assocs []Assoc, arrival time.Time, payload any) (*Record, error) {
 	s.mu.Lock()
 	seg, off, err := s.reserveLocked(ctx, int64(len(raw)))
 	if err != nil {
@@ -407,7 +498,7 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 		s.stats.RejectedBackpressure++
 		s.diskLimitRejected++
 		s.maybeLogDiskLimitLocked("Tail spool request exceeds max_disk_bytes, rejecting", incoming, 0, 0, 0)
-		return fmt.Errorf("%w: max disk bytes", ErrBackpressure)
+		return consumererror.NewPermanent(fmt.Errorf("%w: request %d bytes exceeds max_disk_bytes %d", ErrRecordTooLarge, incoming, s.cfg.MaxDiskBytes))
 	}
 	// Retry removing any previously unreferenced sealed segments whose earlier
 	// os.Remove failed before dropping ready backlog.
