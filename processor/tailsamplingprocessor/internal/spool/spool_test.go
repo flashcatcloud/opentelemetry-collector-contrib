@@ -1457,3 +1457,162 @@ func TestSealedSegmentsCloseFDsAndRecoverWithoutOpenFDs(t *testing.T) {
 	s2.Start()
 	require.Eventually(t, func() bool { return s2.Stats().Delivered == 3 }, 5*time.Second, 10*time.Millisecond)
 }
+
+type alwaysErrSink struct {
+	err error
+}
+
+func (*alwaysErrSink) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+func (s *alwaysErrSink) ConsumeTraces(context.Context, ptrace.Traces) error {
+	return s.err
+}
+
+func TestDeliveryRetryDurationExceededDropsRecord(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.MaxDeliveryRetryDuration = 120 * time.Millisecond
+	s, _, err := Open(cfg, zap.NewNop(), &alwaysErrSink{err: errors.New("transient poison error")})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	tid := pcommon.TraceID{9}
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{9})
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	require.Eventually(t, func() bool {
+		st := s.Stats()
+		return st.LiveRecords == 0 && st.Committed == 1 && st.DeliveryFailures > 0
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestOnFatalHaltsWithoutExit(t *testing.T) {
+	dir := t.TempDir()
+	fatalCh := make(chan error, 1)
+	cfg := testConfig(dir)
+	cfg.OnFatal = func(err error) {
+		select {
+		case fatalCh <- err:
+		default:
+		}
+	}
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	tid := pcommon.TraceID{7}
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{7})
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+
+	_, err = s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+
+	// Force WAL flush failure on next Register.
+	s.mu.Lock()
+	require.NoError(t, s.log.f.Close())
+	s.mu.Unlock()
+
+	_, err = s.Register(t.Context(), raw, []Assoc{{ID: pcommon.TraceID{8}}}, time.Now(), nil)
+	require.Error(t, err)
+
+	select {
+	case fatalErr := <-fatalCh:
+		require.ErrorContains(t, fatalErr, "flush registration")
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnFatal was not called")
+	}
+
+	// Subsequent Admit must fail with the fatal error rather than accepting work.
+	_, err = s.Admit(t.Context())
+	require.Error(t, err)
+	// Stop must return the fatal error cleanly without flushing.
+	require.Error(t, s.Stop())
+
+	// Reopen from disk: the first registered record must still be cleanly recoverable.
+	s2, rec, err := Open(testConfig(dir), zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	require.Len(t, rec.Refeed, 1)
+	require.NoError(t, s2.Stop())
+}
+
+func TestReadLogZeroFilledTailTruncates(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	tid := pcommon.TraceID{3}
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{3})
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+	_, err = s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	require.NoError(t, s.Stop())
+
+	// Append 4096 zero bytes simulating a power-loss zero-filled filesystem tail block.
+	f, err := os.OpenFile(logPath(dir), os.O_WRONLY|os.O_APPEND, 0o640)
+	require.NoError(t, err)
+	_, err = f.Write(make([]byte, 4096))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	// Open must truncate the zero tail and recover the record cleanly.
+	s2, rec, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	require.Len(t, rec.Refeed, 1)
+	require.NoError(t, s2.Stop())
+
+	// Appending zeros followed by non-zero garbage must still fail with errCorrupt.
+	f, err = os.OpenFile(logPath(dir), os.O_WRONLY|os.O_APPEND, 0o640)
+	require.NoError(t, err)
+	bad := make([]byte, 32)
+	bad[20] = 0xAB
+	_, err = f.Write(bad)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	_, _, err = Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.ErrorIs(t, err, errCorrupt)
+}
+
+func TestCheckpointStoppingBeforeWriteErrorDoesNotFatal(t *testing.T) {
+	dir := t.TempDir()
+	fatalCalled := atomic.Bool{}
+	cfg := testConfig(dir)
+	cfg.CheckpointBytes = 0
+	cfg.OnFatal = func(error) { fatalCalled.Store(true) }
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+
+	// Make checkpoint tmp path a directory so writeSnapshot fails, while stopping is set.
+	tmp := logPath(dir) + ".tmp"
+	require.NoError(t, os.Mkdir(tmp, 0o700))
+
+	s.mu.Lock()
+	cut := s.snapshotLocked()
+	s.checkpointing = true
+	s.stopping = true
+	s.background.Add(1)
+	s.mu.Unlock()
+
+	s.checkpoint(cut)
+	require.False(t, fatalCalled.Load(), "stopping checkpoint must not trigger fatalLocked on write error")
+	require.NoError(t, s.Stop())
+}

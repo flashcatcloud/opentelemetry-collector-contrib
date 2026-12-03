@@ -282,7 +282,13 @@ func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 			return off, err
 		}
 		n := binary.LittleEndian.Uint32(hdr[0:4])
-		if n == 0 || n > maxWALFrameBytes {
+		if n == 0 {
+			if isAllZeroTail(hdr[4:8], br) {
+				return off, nil
+			}
+			return off, fmt.Errorf("%w: frame of %d bytes at offset %d", errCorrupt, n, off)
+		}
+		if n > maxWALFrameBytes {
 			return off, fmt.Errorf("%w: frame of %d bytes at offset %d", errCorrupt, n, off)
 		}
 		if fileSize >= 0 && int64(n) > fileSize-off-8 {
@@ -309,5 +315,31 @@ func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 			return off, err
 		}
 		off += 8 + int64(n)
+	}
+}
+
+// isAllZeroTail reports whether prefix and all remaining bytes in r are zero,
+// which occurs on ext4/XFS after sudden host power loss when blocks were
+// allocated before their payload flushed.
+func isAllZeroTail(prefix []byte, r io.Reader) bool {
+	for _, b := range prefix {
+		if b != 0 {
+			return false
+		}
+	}
+	var buf [4096]byte
+	for {
+		n, err := r.Read(buf[:])
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return false
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
 	}
 }

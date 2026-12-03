@@ -140,6 +140,10 @@ func (s *Spool) syncSegment(seg *segment) {
 	seg.syncing = false
 	if err != nil {
 		s.fatalLocked("sync segment", segmentPath(s.cfg.Directory, seg.id), err)
+		return
+	}
+	if s.fatalErr != nil {
+		return
 	}
 	if seg.refs == 0 && s.segs[seg.id] == seg {
 		s.removeSegmentLocked(seg)
@@ -154,7 +158,7 @@ func (s *Spool) syncSegment(seg *segment) {
 func (s *Spool) removeSegmentLocked(seg *segment) {
 	// syncSegment, or the last write through sealedLocked, removes it once
 	// done.
-	if seg.syncing || seg.writers > 0 {
+	if s.fatalErr != nil || seg.syncing || seg.writers > 0 {
 		return
 	}
 	// The commits that released the segment must reach the file first, or a
@@ -162,6 +166,7 @@ func (s *Spool) removeSegmentLocked(seg *segment) {
 	if s.log != nil {
 		if err := s.log.flush(); err != nil {
 			s.fatalLocked("flush WAL before segment removal", logPath(s.cfg.Directory), err, zap.Uint32("segment", seg.id))
+			return
 		}
 	}
 	if seg.f != nil {
@@ -261,6 +266,12 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 	if err != nil {
 		f.Close()
 		return nil, nil, fmt.Errorf("replay tail spool log: %w", err)
+	}
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > end {
+		logger.Warn("Truncating torn tail spool WAL tail",
+			zap.String("path", logPath(cfg.Directory)),
+			zap.Int64("truncated_from", info.Size()),
+			zap.Int64("truncated_to", end))
 	}
 	if err := f.Truncate(end); err != nil {
 		f.Close()
@@ -649,21 +660,26 @@ func (s *Spool) checkpoint(cut checkpointSnapshot) {
 	tail := s.log.tail
 	s.log.tail = nil
 	s.checkpointing = false
+	if s.stopping || s.fatalErr != nil {
+		if w != nil {
+			w.f.Close()
+		}
+		os.Remove(tmp)
+		return
+	}
 	if err != nil {
 		s.fatalLocked("write checkpoint", tmp, err)
-	}
-	if s.stopping {
-		w.f.Close()
-		os.Remove(tmp)
 		return
 	}
 	snapshot := w.size
 	if err := w.appendEncoded(tail); err != nil {
 		w.f.Close()
 		s.fatalLocked("append checkpoint tail", tmp, err)
+		return
 	}
 	if err := s.installLocked(w, tmp, snapshot); err != nil {
 		s.fatalLocked("install checkpoint", tmp, err)
+		return
 	}
 }
 
@@ -783,6 +799,12 @@ func writeSnapshot(path string, cut checkpointSnapshot) (*logWriter, error) {
 	if err := cut.writeTo(w); err != nil {
 		f.Close()
 		return nil, err
+	}
+	// Pre-sync the snapshot body outside s.mu so installLocked only flushes
+	// the small incremental tail appended while the lock was released.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("sync checkpoint snapshot: %w", err)
 	}
 	return w, nil
 }

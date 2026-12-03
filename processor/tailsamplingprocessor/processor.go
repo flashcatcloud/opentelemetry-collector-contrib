@@ -121,6 +121,7 @@ type tailSamplingSpanProcessor struct {
 	spool     *spool.Spool
 	foldPlan  *sampling.FoldPlan
 	recovered *spool.Recovered
+	restoring atomic.Bool
 	// fixedOrder splits requests and decides traces in a fixed order, so the
 	// decision caches evolve the same way when a spool replays requests.
 	fixedOrder bool
@@ -238,6 +239,9 @@ func (tsp *tailSamplingSpanProcessor) Start(_ context.Context, host component.Ho
 	if tsp.cfg.Spool != nil {
 		if tsp.recovered, err = tsp.startSpool(); err != nil {
 			return err
+		}
+		if len(tsp.recovered.Refeed) > 0 || len(tsp.recovered.Memo) > 0 {
+			tsp.restoring.Store(true)
 		}
 	}
 
@@ -1149,6 +1153,14 @@ func (tsp *tailSamplingSpanProcessor) makeDecisionOnSpanIngest(id pcommon.TraceI
 // dest scopes in first-seen order. Traces come in first-seen order if
 // ordered is set, and in map order otherwise.
 func splitResourceSpansByTrace(rss ptrace.ResourceSpans, ordered bool) []traceBatch {
+	return splitResourceSpansByTraceMode(rss, ordered, false)
+}
+
+func splitResourceSpansByTraceCopy(rss ptrace.ResourceSpans, ordered bool) []traceBatch {
+	return splitResourceSpansByTraceMode(rss, ordered, true)
+}
+
+func splitResourceSpansByTraceMode(rss ptrace.ResourceSpans, ordered, copySpans bool) []traceBatch {
 	srcScopes := rss.ScopeSpans()
 	type builder struct {
 		rs        ptrace.ResourceSpans
@@ -1185,7 +1197,11 @@ func splitResourceSpansByTrace(rss ptrace.ResourceSpans, ordered bool) []traceBa
 				b.lastScope = j
 			}
 			destSpan := b.destScope.Spans().AppendEmpty()
-			span.MoveTo(destSpan)
+			if copySpans {
+				span.CopyTo(destSpan)
+			} else {
+				span.MoveTo(destSpan)
+			}
 			b.count++
 			if destSpan.ParentSpanID().IsEmpty() {
 				b.hasRoot = true
@@ -1392,6 +1408,7 @@ func (tsp *tailSamplingSpanProcessor) Shutdown(context.Context) error {
 		<-tsp.doneChan
 	}
 	if tsp.spool != nil {
+		tsp.telemetry.Shutdown()
 		return tsp.spool.Stop()
 	}
 	return nil

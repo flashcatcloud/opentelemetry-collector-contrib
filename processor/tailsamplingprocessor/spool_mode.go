@@ -11,7 +11,9 @@ import (
 	"sort"
 	"time"
 
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/cache"
@@ -62,22 +64,69 @@ func (tsp *tailSamplingSpanProcessor) startSpool() (*spool.Recovered, error) {
 
 		// Like the work channel of the in-memory processor, so the loop
 		// lags the acknowledged requests by as little.
-		MaxUnprocessed:       runtime.NumCPU(),
-		MinFreeDisk:          cfg.MinFreeDisk,
-		MaxDiskBytes:         cfg.MaxDiskBytes,
-		MinDeadlineRemaining: cfg.MinDeadlineRemaining,
-		ReadRetries:          cfg.ReadRetries,
+		MaxUnprocessed:           runtime.NumCPU(),
+		MinFreeDisk:              cfg.MinFreeDisk,
+		MaxDiskBytes:             cfg.MaxDiskBytes,
+		MinDeadlineRemaining:     cfg.MinDeadlineRemaining,
+		ReadRetries:              cfg.ReadRetries,
+		MaxDeliveryRetryDuration: cfg.MaxDeliveryRetryDuration,
+		OnFatal: func(err error) {
+			componentstatus.ReportStatus(tsp.host, componentstatus.NewFatalErrorEvent(err))
+		},
 	}, tsp.logger, tsp.nextConsumer)
 	if err != nil {
 		return nil, err
 	}
 	tsp.spool = sp
+	if err := tsp.registerSpoolTelemetry(sp); err != nil {
+		tsp.logger.Warn("Failed to register tail spool telemetry callbacks", zap.Error(err))
+	}
 	sp.Start()
 	tsp.logger.Info("Tail spool opened",
 		zap.String("directory", cfg.Directory),
 		zap.Int("refeed_records", len(recovered.Refeed)),
 		zap.Int("restored_decisions", len(recovered.Memo)))
 	return recovered, nil
+}
+
+func (tsp *tailSamplingSpanProcessor) registerSpoolTelemetry(sp *spool.Spool) error {
+	if tsp.telemetry == nil {
+		return nil
+	}
+	return errors.Join(
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolDiskBytesCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(sp.Stats().DiskBytes)
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolLiveRecordsCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().LiveRecords))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolReadyRecordsCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().ReadyRecords))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolUnprocessedRecordsCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().UnprocessedRecords))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolDroppedBacklogCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().DroppedBacklog))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolRejectedBackpressureCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().RejectedBackpressure))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolDeliveryFailuresCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().DeliveryFailures))
+			return nil
+		}),
+		tsp.telemetry.RegisterProcessorTailSamplingSpoolReleasedUnreadableCallback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(int64(sp.Stats().ReleasedUnreadable))
+			return nil
+		}),
+	)
 }
 
 // consumeSpooled registers the request, which is acknowledged once it is
@@ -93,15 +142,18 @@ func (tsp *tailSamplingSpanProcessor) consumeSpooled(ctx context.Context, td ptr
 		return nil
 	}
 
+	if tsp.restoring.Load() {
+		return fmt.Errorf("%w: spool is restoring", spool.ErrBackpressure)
+	}
+
 	// Acquire a queue slot and verify cheap admission gates before marshaling,
-	// mutating td, or running policy folding.
+	// splitting, or running policy folding.
 	adm, err := tsp.spool.Admit(ctx)
 	if err != nil {
 		return err
 	}
 	defer adm.Release()
 
-	// Marshal before splitting, since splitting moves the spans out of td.
 	var m ptrace.ProtoMarshaler
 	data, err := m.MarshalTraces(td)
 	if err != nil {
@@ -110,10 +162,13 @@ func (tsp *tailSamplingSpanProcessor) consumeSpooled(ctx context.Context, td ptr
 	if err := tsp.spool.CheckSize(len(data)); err != nil {
 		return err
 	}
+	// Copy spans instead of moving them out of td so that a retryable failure
+	// in RegisterAdmitted (e.g. MaxDiskBytes backpressure or a write error)
+	// leaves the caller's input traces intact for retry.
 	var assocs []spool.Assoc
 	var batches []traceBatch
 	for ri, rss := range td.ResourceSpans().All() {
-		for _, b := range splitResourceSpansByTrace(rss, true) {
+		for _, b := range splitResourceSpansByTraceCopy(rss, true) {
 			b.idx = len(assocs)
 			assocs = append(assocs, spool.Assoc{ID: b.id, Resource: uint32(ri)})
 			batches = append(batches, tsp.prepareFragment(b))
@@ -287,6 +342,7 @@ func (tsp *tailSamplingSpanProcessor) processSpooledTrace(b traceBatch, arrival 
 // restoreSpool rebuilds the decisions and pending traces of the previous
 // run before new requests are processed. It returns false if stopped early.
 func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, tickChan <-chan time.Time) bool {
+	defer tsp.restoring.Store(false)
 	start := time.Now()
 	var active []spool.MemoEntry
 	for _, e := range recovered.Memo {
@@ -359,10 +415,14 @@ func (tsp *tailSamplingSpanProcessor) restoreSpool(recovered *spool.Recovered, t
 		restoreDecision(e)
 	}
 	tsp.spool.Flush()
+	dur := time.Since(start)
+	if tsp.telemetry != nil {
+		tsp.telemetry.ProcessorTailSamplingSpoolRestoreDuration.Record(tsp.ctx, dur.Milliseconds())
+	}
 	tsp.logger.Info("Tail spool restored",
 		zap.Int("refeed_records", len(recovered.Refeed)),
 		zap.Int("refeed_fragments", fragments),
 		zap.Int("pending_traces", len(tsp.idToTrace)),
-		zap.Duration("duration", time.Since(start)))
+		zap.Duration("duration", dur))
 	return true
 }

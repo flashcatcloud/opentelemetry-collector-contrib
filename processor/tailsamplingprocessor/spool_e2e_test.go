@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor"
@@ -803,4 +804,106 @@ func TestSpoolEvictedTraceIDReentryNotDecidedEarlyByStaleBatch(t *testing.T) {
 		spans, _ := sink.snapshot()
 		return len(spans) == 2
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestSpoolRegisterAdmittedFailureDoesNotMutateInputTraces(t *testing.T) {
+	var c testTSPController
+	// Create a trace payload to measure its exact marshaled size.
+	mkTrace := func(tid byte, sid byte, name string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{tid, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+		sp.SetSpanID(pcommon.SpanID{sid, 1, 2, 3, 4, 5, 6, 7})
+		sp.SetName(name)
+		return td
+	}
+	sample := mkTrace(1, 1, "first-span")
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(sample)
+	require.NoError(t, err)
+
+	// Allow 2 traces across 2 segments on disk, reject the 3rd inside
+	// RegisterAdmitted (MaxDiskBytes), while CheckSize passes because each
+	// individual request fits within MaxDiskBytes.
+	maxDisk := 2*int64(len(raw)) + int64(len(raw))/2
+	sink := newSpanCounter()
+	cfg := Config{
+		DecisionWait:     time.Second,
+		NumTraces:        100,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{Name: "always", Type: AlwaysSample},
+		}},
+		Spool: &SpoolConfig{
+			Directory:    t.TempDir(),
+			SegmentSize:  int64(len(raw)),
+			MaxDiskBytes: maxDisk,
+		},
+		Options: []Option{withManualTicks(&c)},
+	}
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), sink, cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	// 1st and 2nd requests fill seg 1 (sealed) and seg 2 (active) and stay pending.
+	require.NoError(t, p.ConsumeTraces(t.Context(), sample))
+	waitSpoolTaken(t, p)
+	require.NoError(t, p.ConsumeTraces(t.Context(), mkTrace(2, 2, "second-span")))
+	waitSpoolTaken(t, p)
+
+	// 3rd request passes Admit and CheckSize, then fails in RegisterAdmitted due to MaxDiskBytes.
+	td3 := mkTrace(3, 3, "retry-me")
+	wantTID := td3.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).TraceID()
+	wantSID := td3.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SpanID()
+
+	err = p.ConsumeTraces(t.Context(), td3)
+	require.ErrorIs(t, err, spool.ErrBackpressure)
+
+	// Input td3 must remain completely intact (not zeroed by MoveTo).
+	require.Equal(t, 1, td3.SpanCount())
+	got := td3.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	require.Equal(t, wantTID, got.TraceID())
+	require.Equal(t, wantSID, got.SpanID())
+	require.Equal(t, "retry-me", got.Name())
+
+	// Drain 1st & 2nd requests so sealed seg 1 is reclaimed and disk space frees,
+	// then retry using the EXACT same td3.
+	for range 3 {
+		c.waitForTick()
+	}
+	require.Eventually(t, func() bool {
+		return spoolOf(p).Stats().LiveRecords == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, p.ConsumeTraces(t.Context(), td3))
+	waitSpoolTaken(t, p)
+	for range 3 {
+		c.waitForTick()
+	}
+	require.Eventually(t, func() bool {
+		spans, _ := sink.snapshot()
+		return spans[wantSID] == 1
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestSpoolValidateRejectsIncompatibleFeatureGates(t *testing.T) {
+	for _, gate := range []*featuregate.Gate{
+		metadata.ProcessorTailsamplingprocessorRecordpolicyFeatureGate,
+		metadata.ProcessorTailsamplingprocessorUsetracestateFeatureGate,
+	} {
+		t.Run(gate.ID(), func(t *testing.T) {
+			prev := gate.IsEnabled()
+			require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), true))
+			t.Cleanup(func() {
+				require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), prev))
+			})
+			cfg := Config{
+				DecisionWait:     time.Second,
+				NumTraces:        10,
+				SamplingStrategy: samplingStrategyTraceComplete,
+				Spool:            &SpoolConfig{Directory: t.TempDir()},
+			}
+			require.ErrorContains(t, cfg.Validate(), "recordpolicy and usetracestate")
+		})
+	}
 }

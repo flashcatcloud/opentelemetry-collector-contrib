@@ -71,6 +71,16 @@ type Config struct {
 	// again, with a growing delay, before it is released with its spans
 	// dropped. A record that does not decode is released at once.
 	ReadRetries int
+	// MaxDeliveryRetryDuration bounds how long a single ready record retries
+	// transient downstream delivery errors before it is dropped and committed
+	// so poison-pill batches cannot permanently wedge delivery workers.
+	// Zero disables the time bound.
+	MaxDeliveryRetryDuration time.Duration
+	// OnFatal, if set, is invoked asynchronously instead of os.Exit(1) when
+	// an unrecoverable WAL or storage persistence failure occurs. The spool
+	// enters a halted state that rejects new writes and skips WAL flushes or
+	// segment removals during Stop so disk state remains replayable.
+	OnFatal func(error)
 }
 
 func (cfg Config) cacheKey(keep bool) func(pcommon.TraceID) uint64 {
@@ -200,6 +210,7 @@ type Spool struct {
 	readyCond   *sync.Cond
 	retryTimers map[*time.Timer]struct{}
 	stopping    bool
+	fatalErr    error
 	stopped     chan struct{}
 	stopCtx     context.Context
 	stopCancel  context.CancelFunc
@@ -245,6 +256,7 @@ type Stats struct {
 	Checkpoints         uint64
 	LiveRecords         int
 	LiveSegments        int
+	DiskBytes           int64
 	PendingTraces       int
 	ReadyRecords        int
 	RetryingRecords     int
@@ -272,13 +284,34 @@ func (s *Spool) BeginStop() {
 	s.mu.Unlock()
 }
 
-// fatalLocked terminates before any deferred unlock or segment cleanup.
-// A failed persistence operation can leave memory ahead of the replayable log.
+// fatalLocked terminates or halts the spool before any deferred unlock or
+// segment cleanup. A failed persistence operation can leave memory ahead of
+// the replayable log.
 func (s *Spool) fatalLocked(op, path string, err error, fields ...zap.Field) {
 	fields = append(fields, zap.String("operation", op), zap.String("path", path), zap.Error(err))
 	s.logger.Error("Fatal tail spool storage failure", fields...)
 	_ = s.logger.Sync()
-	os.Exit(1)
+	if s.cfg.OnFatal == nil {
+		os.Exit(1)
+	}
+	if s.fatalErr != nil {
+		return
+	}
+	s.fatalErr = fmt.Errorf("tail spool %s (%s): %w", op, path, err)
+	if !s.stopping {
+		close(s.stopped)
+	}
+	s.stopping = true
+	if s.stopCancel != nil {
+		s.stopCancel()
+	}
+	for t := range s.retryTimers {
+		t.Stop()
+	}
+	if s.readyCond != nil {
+		s.readyCond.Broadcast()
+	}
+	go s.cfg.OnFatal(s.fatalErr)
 }
 
 // Admission holds a reserved queue slot obtained from Admit before the caller
@@ -309,6 +342,12 @@ func (s *Spool) Admit(ctx context.Context) (*Admission, error) {
 		return nil, err
 	}
 	s.mu.Lock()
+	if s.fatalErr != nil {
+		err := s.fatalErr
+		s.freeRoomLocked()
+		s.mu.Unlock()
+		return nil, err
+	}
 	if s.stopping {
 		s.freeRoomLocked()
 		s.mu.Unlock()
@@ -422,6 +461,9 @@ func (s *Spool) registerWithRoom(ctx context.Context, raw []byte, assocs []Assoc
 			zap.Uint32("segment", seg.id), zap.Int64("offset", off), zap.Error(err))
 		return nil, fmt.Errorf("write tail spool segment: %w", err)
 	}
+	if s.fatalErr != nil {
+		return nil, s.fatalErr
+	}
 	if s.stopping {
 		return nil, ErrStopped
 	}
@@ -432,9 +474,11 @@ func (s *Spool) registerWithRoom(ctx context.Context, raw []byte, assocs []Assoc
 	s.nextSeq++
 	if err := s.log.append(&frame{kind: frameRecord, seq: r.seq, seg: seg.id, off: off, length: r.length, arrival: r.arrival, assocs: assocs}); err != nil {
 		s.fatalLocked("append registration", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
+		return nil, s.fatalErr
 	}
 	if err := s.log.flush(); err != nil {
 		s.fatalLocked("flush registration", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
+		return nil, s.fatalErr
 	}
 	seg.refs++
 	s.records[r.seq] = r
@@ -454,6 +498,9 @@ func (s *Spool) registerWithRoom(ctx context.Context, raw []byte, assocs []Assoc
 // reserveLocked checks that a request of n bytes may be written and
 // reserves space for it in the active segment.
 func (s *Spool) reserveLocked(ctx context.Context, n int64) (*segment, int64, error) {
+	if s.fatalErr != nil {
+		return nil, 0, s.fatalErr
+	}
 	if s.stopping {
 		return nil, 0, ErrStopped
 	}
@@ -576,7 +623,7 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 	var droppedRecs uint64
 	var firstSeq, lastSeq uint64
 	keptReady := s.ready[:0]
-	for _, r := range s.ready {
+	for i, r := range s.ready {
 		if _, drop := dropSegs[r.seg]; !drop {
 			keptReady = append(keptReady, r)
 			continue
@@ -590,7 +637,17 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 		s.stats.DroppedBacklogBytes += uint64(r.length)
 		s.diskLimitDropped++
 		s.appendLocked(&frame{kind: frameCommit, seq: r.seq})
+		if s.fatalErr != nil {
+			keptReady = append(keptReady, s.ready[i:]...)
+			s.ready = keptReady
+			return s.fatalErr
+		}
 		s.releaseLocked(r)
+		if s.fatalErr != nil {
+			keptReady = append(keptReady, s.ready[i+1:]...)
+			s.ready = keptReady
+			return s.fatalErr
+		}
 	}
 	for i := len(keptReady); i < len(s.ready); i++ {
 		s.ready[i] = nil
@@ -776,10 +833,13 @@ func (s *Spool) attachLocked(p *Pending, r *Record, i int) {
 func (s *Spool) Inherit(r *Record, i int, keep bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.state[i] != unsettled {
+	if s.fatalErr != nil || r.state[i] != unsettled {
 		return
 	}
 	s.appendLocked(&frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: keep})
+	if s.fatalErr != nil {
+		return
+	}
 	s.settleLocked(r, i, keep)
 }
 
@@ -792,7 +852,7 @@ func (s *Spool) Decide(p *Pending, id pcommon.TraceID, keep bool) {
 func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, displaced *pcommon.TraceID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(p.refs) == 0 {
+	if s.fatalErr != nil || len(p.refs) == 0 {
 		return
 	}
 	kind := byte(frameDrop)
@@ -800,6 +860,9 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 		kind = frameKeep
 	}
 	s.logBeyondWatermarkLocked(p, keep)
+	if s.fatalErr != nil {
+		return
+	}
 	first := p.refs[0]
 	enter := Position{first.rec.seq, uint32(first.idx)}
 	// Get/Put-only caches use FIFO in the WAL mirror. Persist that victim
@@ -815,6 +878,9 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 		}
 	}
 	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id, enter: enter, displaced: displaced})
+	if s.fatalErr != nil {
+		return
+	}
 	s.memo.replace(id, keep, enter, displaced)
 	s.settlePendingLocked(p, keep)
 }
@@ -825,8 +891,17 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 func (s *Spool) Evict(p *Pending, id pcommon.TraceID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fatalErr != nil {
+		return
+	}
 	s.logBeyondWatermarkLocked(p, false)
+	if s.fatalErr != nil {
+		return
+	}
 	s.appendLocked(&frame{kind: frameEvict, seq: s.wm, id: id})
+	if s.fatalErr != nil {
+		return
+	}
 	s.memo.remove(id)
 	s.stats.Evicted++
 	s.settlePendingLocked(p, false)
@@ -883,8 +958,12 @@ func (s *Spool) End(r *Record) {
 func (s *Spool) Flush() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fatalErr != nil {
+		return
+	}
 	if err := s.log.flush(); err != nil {
 		s.fatalLocked("flush WAL", logPath(s.cfg.Directory), err)
+		return
 	}
 	s.maybeCheckpointLocked()
 }
@@ -896,6 +975,7 @@ func (s *Spool) Stats() Stats {
 	st := s.stats
 	st.LiveRecords = len(s.records)
 	st.LiveSegments = len(s.segs)
+	st.DiskBytes = s.diskBytes
 	st.PendingTraces = s.pendingTraces
 	st.ReadyRecords = len(s.ready)
 	st.RetryingRecords = len(s.retryTimers)
@@ -905,7 +985,7 @@ func (s *Spool) Stats() Stats {
 
 func (s *Spool) appendLocked(f *frame) {
 	// During replay the state is rebuilt from the log and needs no frames.
-	if s.log == nil {
+	if s.log == nil || s.fatalErr != nil {
 		return
 	}
 	if err := s.log.append(f); err != nil {
@@ -972,6 +1052,9 @@ func (s *Spool) finishLocked(r *Record) {
 		return
 	}
 	s.appendLocked(&frame{kind: frameCommit, seq: r.seq})
+	if s.fatalErr != nil {
+		return
+	}
 	s.releaseLocked(r)
 }
 

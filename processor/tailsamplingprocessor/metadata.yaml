@@ -203,6 +203,90 @@ telemetry:
       gauge:
         value_type: int
 
+    processor_tail_sampling_spool_delivery_failures:
+      description: Cumulative number of downstream delivery attempts that failed in the tail spool
+      stability: development
+      unit: "{failures}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+        async: true
+
+    processor_tail_sampling_spool_disk_bytes:
+      description: Current total on-disk segment bytes held by the tail spool
+      stability: development
+      unit: "By"
+      enabled: true
+      gauge:
+        value_type: int
+        async: true
+
+    processor_tail_sampling_spool_dropped_backlog:
+      description: Cumulative number of ready backlog records dropped to stay within max_disk_bytes
+      stability: development
+      unit: "{records}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+        async: true
+
+    processor_tail_sampling_spool_live_records:
+      description: Current number of live records tracked by the tail spool
+      stability: development
+      unit: "{records}"
+      enabled: true
+      gauge:
+        value_type: int
+        async: true
+
+    processor_tail_sampling_spool_ready_records:
+      description: Current number of kept records queued for downstream delivery in the tail spool
+      stability: development
+      unit: "{records}"
+      enabled: true
+      gauge:
+        value_type: int
+        async: true
+
+    processor_tail_sampling_spool_rejected_backpressure:
+      description: Cumulative number of incoming requests rejected due to tail spool backpressure limits
+      stability: development
+      unit: "{requests}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+        async: true
+
+    processor_tail_sampling_spool_released_unreadable:
+      description: Cumulative number of stored tail spool records released because they could not be read or decoded
+      stability: development
+      unit: "{records}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+        async: true
+
+    processor_tail_sampling_spool_restore_duration:
+      description: Duration (in milliseconds) of tail spool state restoration on startup
+      stability: development
+      unit: ms
+      enabled: true
+      gauge:
+        value_type: int
+
+    processor_tail_sampling_spool_unprocessed_records:
+      description: Current number of registered records waiting to be processed by the tail sampling loop
+      stability: development
+      unit: "{records}"
+      enabled: true
+      gauge:
+        value_type: int
+        async: true
+
     processor_tail_sampling_traces_dropped_too_large:
       description: Count of traces that were dropped because they were too large
       stability: development

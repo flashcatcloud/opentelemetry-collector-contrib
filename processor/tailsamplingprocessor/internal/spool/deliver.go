@@ -72,7 +72,14 @@ func (s *Spool) Stop() error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.log.flush()
+	var err error
+	if s.fatalErr != nil {
+		// Never flush buffered WAL frames after a fatal persistence error;
+		// memory may be ahead of the replayable log.
+		err = s.fatalErr
+	} else {
+		err = s.log.flush()
+	}
 	s.log.f.Close()
 	for _, seg := range s.segs {
 		if seg.f != nil {
@@ -138,9 +145,17 @@ func (s *Spool) worker() {
 		s.inflight -= int64(r.length)
 		switch {
 		case delivered:
+			if s.fatalErr != nil {
+				s.ready = append(s.ready, r)
+				break
+			}
 			s.appendLocked(&frame{kind: frameCommit, seq: r.seq})
+			if s.fatalErr != nil {
+				break
+			}
 			if err := s.log.flush(); err != nil {
 				s.fatalLocked("flush delivery commit", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
+				break
 			}
 			s.releaseLocked(r)
 			s.maybeCheckpointLocked()
@@ -295,6 +310,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 	}
 	spans := filterKept(td, keep)
 	var partialBase *ptrace.Traces
+	var retryStart time.Time
 	backoff := 50 * time.Millisecond
 	for {
 		err := s.next.ConsumeTraces(s.stopCtx, td)
@@ -312,6 +328,22 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			s.logger.Error("Tail spool delivery permanently rejected, dropping record",
 				zap.Uint64("seq", r.seq), zap.Int("spans", spans), zap.Error(err))
 			return true, nil
+		}
+		if s.cfg.MaxDeliveryRetryDuration > 0 {
+			if retryStart.IsZero() {
+				retryStart = time.Now()
+			} else if time.Since(retryStart) >= s.cfg.MaxDeliveryRetryDuration {
+				s.mu.Lock()
+				s.stats.DeliveryFailures++
+				s.mu.Unlock()
+				s.logger.Error("Tail spool delivery retry duration exceeded, dropping record",
+					zap.Uint64("seq", r.seq),
+					zap.Int("spans", spans),
+					zap.Duration("elapsed", time.Since(retryStart)),
+					zap.Duration("max_delivery_retry_duration", s.cfg.MaxDeliveryRetryDuration),
+					zap.Error(err))
+				return true, nil
+			}
 		}
 		if !isMultiError(err) {
 			var partial consumererror.Traces

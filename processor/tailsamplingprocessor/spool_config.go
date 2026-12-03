@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/telemetry"
 )
 
 // SpoolConfig configures the on-disk spool.
@@ -46,6 +48,11 @@ type SpoolConfig struct {
 	// back is read again, with a growing delay, before its spans are
 	// dropped. Zero drops them at the first failure.
 	ReadRetries int `mapstructure:"read_retries"`
+	// MaxDeliveryRetryDuration bounds how long a single ready record retries
+	// transient downstream delivery errors before it is dropped and committed
+	// so poison-pill batches cannot permanently wedge delivery workers.
+	// Defaults to 10m.
+	MaxDeliveryRetryDuration time.Duration `mapstructure:"max_delivery_retry_duration"`
 }
 
 func (cfg *SpoolConfig) withDefaults() SpoolConfig {
@@ -64,6 +71,9 @@ func (cfg *SpoolConfig) withDefaults() SpoolConfig {
 	}
 	if out.MaxDiskBytes <= 0 {
 		out.MaxDiskBytes = 10 << 30
+	}
+	if out.MaxDeliveryRetryDuration <= 0 {
+		out.MaxDeliveryRetryDuration = 10 * time.Minute
 	}
 	return out
 }
@@ -109,6 +119,12 @@ func (cfg *Config) validateSpool() error {
 	}
 	if cfg.Spool.ReadRetries < 0 {
 		return errors.New("spool.read_retries must not be negative")
+	}
+	if cfg.Spool.MaxDeliveryRetryDuration < 0 {
+		return errors.New("spool.max_delivery_retry_duration must not be negative")
+	}
+	if telemetry.IsRecordPolicyEnabled() || telemetry.IsUseTracestateEnabled() {
+		return errors.New("spool does not support the recordpolicy and usetracestate feature gates")
 	}
 	if cfg.BlockOnOverflow {
 		if cfg.NumTraces == 0 {

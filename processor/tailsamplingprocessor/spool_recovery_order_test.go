@@ -264,6 +264,7 @@ func TestPendingRefeedWithCollidingCacheKey(t *testing.T) {
 		if restart {
 			require.NoError(t, p.Shutdown(t.Context()))
 			p, c = newDiffProcessor(t, cfg, sink)
+			require.Eventually(t, func() bool { return !p.(*shardedProcessor).shards[0].restoring.Load() }, 3*time.Second, time.Millisecond)
 		}
 		// A genuinely new fragment still uses the right-half lookup and
 		// inherits D's cached drop in both runs.
