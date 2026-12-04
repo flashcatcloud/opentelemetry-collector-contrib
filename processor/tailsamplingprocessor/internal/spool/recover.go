@@ -164,7 +164,7 @@ func (s *Spool) removeSegmentLocked(seg *segment) {
 	// The commits that released the segment must reach the file first, or a
 	// restart would find registrations pointing into a removed segment.
 	if s.log != nil {
-		if err := s.log.flush(); err != nil {
+		if err := s.flushLogLocked(); err != nil {
 			s.fatalLocked("flush WAL before segment removal", logPath(s.cfg.Directory), err, zap.Uint32("segment", seg.id))
 			return
 		}
@@ -310,9 +310,10 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 }
 
 type replay struct {
-	s     *Spool
-	order []*Record
-	swept int
+	s         *Spool
+	order     []uint64
+	swept     int
+	readyDead int
 	// pending holds the instance of each trace as the log rebuilds it.
 	pending map[pcommon.TraceID]*Pending
 }
@@ -350,7 +351,7 @@ func (rp *replay) apply(f frame) error {
 		}
 		seg.refs++
 		s.records[r.seq] = r
-		rp.order = append(rp.order, r)
+		rp.order = append(rp.order, r.seq)
 		s.nextSeq = max(s.nextSeq, f.seq+1)
 	case frameAttached:
 		r := rp.record(f.seq)
@@ -366,6 +367,16 @@ func (rp *replay) apply(f frame) error {
 		rp.sweep(f.seq)
 		s.memo.replace(f.id, f.kind == frameKeep, f.enter, f.displaced)
 		rp.settle(f.id, f.kind == frameKeep)
+		// Also settle already-attached associations of f.id in the in-progress
+		// record beyond watermark so a decision is atomic even if WAL is
+		// truncated before the trailing frameLate frames.
+		if r := rp.record(s.wm + 1); r != nil && r.attachedThrough > 0 {
+			for i := 0; i < r.attachedThrough && i < len(r.assocs); i++ {
+				if r.assocs[i].ID == f.id && r.state[i] == unsettled {
+					s.settleLocked(r, i, f.kind == frameKeep)
+				}
+			}
+		}
 	case frameEvict:
 		rp.sweep(f.seq)
 		s.memo.remove(f.id)
@@ -392,7 +403,15 @@ func (rp *replay) apply(f frame) error {
 		s.settleLocked(r, i, f.keep)
 	case frameCommit:
 		if r := rp.record(f.seq); r != nil {
+			wasReady := r.open == 0 && r.keeps > 0
 			s.releaseLocked(r)
+			if wasReady {
+				rp.readyDead++
+				if rp.readyDead >= 4096 && rp.readyDead*2 >= len(s.ready) {
+					s.ready = slices.DeleteFunc(s.ready, func(x *Record) bool { return x.done })
+					rp.readyDead = 0
+				}
+			}
 		}
 	case frameMemo:
 		s.memo.put(f.id, f.keep, f.enter)
@@ -408,10 +427,11 @@ func (rp *replay) sweep(wm uint64) {
 		return
 	}
 	s.wm = wm
-	for rp.swept < len(rp.order) && rp.order[rp.swept].seq <= wm {
-		r := rp.order[rp.swept]
+	for rp.swept < len(rp.order) && rp.order[rp.swept] <= wm {
+		seq := rp.order[rp.swept]
 		rp.swept++
-		if r.done {
+		r := s.records[seq]
+		if r == nil || r.done {
 			continue
 		}
 		for i, a := range r.assocs {
@@ -425,6 +445,11 @@ func (rp *replay) sweep(wm uint64) {
 			}
 			s.attachLocked(p, r, i)
 		}
+	}
+	if rp.swept >= 4096 && rp.swept*2 >= len(rp.order) {
+		n := copy(rp.order, rp.order[rp.swept:])
+		rp.order = rp.order[:n]
+		rp.swept = 0
 	}
 }
 
@@ -567,6 +592,14 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 			// flushed before shutdown: release now so it is not persisted into
 			// the new snapshot and does not pin its segment forever.
 			s.releaseLocked(r)
+		}
+	}
+	// Drop any segments whose last live records were released above so the
+	// obsolete scan below deletes their files only after installLocked
+	// atomically replaces spool.log.
+	for id, seg := range s.segs {
+		if seg.refs == 0 {
+			delete(s.segs, id)
 		}
 	}
 	// Records to refeed count as unprocessed again.

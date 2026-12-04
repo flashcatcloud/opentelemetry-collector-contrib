@@ -22,6 +22,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/processortest"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
@@ -906,4 +908,133 @@ func TestSpoolValidateRejectsIncompatibleFeatureGates(t *testing.T) {
 			require.ErrorContains(t, cfg.Validate(), "recordpolicy and usetracestate")
 		})
 	}
+}
+
+func TestSpoolRestoringRejectsThenAccepts(t *testing.T) {
+	var c testTSPController
+	sink := newSpanCounter()
+	cfg := Config{
+		DecisionWait:     time.Second,
+		NumTraces:        100,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{Name: "always", Type: AlwaysSample},
+		}},
+		Spool:   &SpoolConfig{Directory: t.TempDir()},
+		Options: []Option{withManualTicks(&c)},
+	}
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), sink, cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(t.Context())) })
+
+	tsp := p.(*shardedProcessor).shards[0]
+	tsp.restoring.Store(true)
+
+	tid := pcommon.TraceID{0x11, 0x22}
+	sid := pcommon.SpanID{0x33, 0x44}
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(tid)
+	sp.SetSpanID(sid)
+	sp.SetName("during-restore")
+
+	// While restoring, ConsumeTraces must fast-reject with ErrBackpressure without mutating td.
+	err = p.ConsumeTraces(t.Context(), td)
+	require.ErrorIs(t, err, spool.ErrBackpressure)
+	require.Equal(t, 1, td.SpanCount())
+	require.Equal(t, tid, td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).TraceID())
+	require.Equal(t, sid, td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SpanID())
+
+	// Once restoration finishes, the same td is accepted and delivered cleanly.
+	tsp.restoring.Store(false)
+	require.NoError(t, p.ConsumeTraces(t.Context(), td))
+	waitSpoolTaken(t, p)
+	for range 3 {
+		c.waitForTick()
+	}
+	require.Eventually(t, func() bool {
+		spans, _ := sink.snapshot()
+		return spans[sid] == 1
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestSpoolTelemetryCallbacksAndShutdown(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	set := processortest.NewNopSettings(metadata.Type)
+	set.MeterProvider = mp
+
+	var c testTSPController
+	cfg := Config{
+		DecisionWait:     time.Second,
+		NumTraces:        100,
+		SamplingStrategy: samplingStrategyTraceComplete,
+		PolicyCfgs: []PolicyCfg{{
+			sharedPolicyCfg: sharedPolicyCfg{Name: "always", Type: AlwaysSample},
+		}},
+		Spool:   &SpoolConfig{Directory: t.TempDir()},
+		Options: []Option{withManualTicks(&c)},
+	}
+	p, err := newTracesProcessor(t.Context(), set, newSpanCounter(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+
+	// Wait for initial restoreSpool to record restore_duration.
+	c.waitForTick()
+
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{0xAA})
+	sp.SetSpanID(pcommon.SpanID{0xBB})
+	require.NoError(t, p.ConsumeTraces(t.Context(), td))
+	waitSpoolTaken(t, p)
+
+	collectSpoolMetrics := func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &rm))
+		got := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				switch d := m.Data.(type) {
+				case metricdata.Gauge[int64]:
+					if len(d.DataPoints) > 0 {
+						got[m.Name] = d.DataPoints[0].Value
+					}
+				case metricdata.Sum[int64]:
+					if len(d.DataPoints) > 0 {
+						got[m.Name] = d.DataPoints[0].Value
+					}
+				}
+			}
+		}
+		return got
+	}
+
+	got := collectSpoolMetrics()
+	for _, name := range []string{
+		"otelcol_processor_tail_sampling_spool_disk_bytes",
+		"otelcol_processor_tail_sampling_spool_live_records",
+		"otelcol_processor_tail_sampling_spool_ready_records",
+		"otelcol_processor_tail_sampling_spool_unprocessed_records",
+		"otelcol_processor_tail_sampling_spool_dropped_backlog",
+		"otelcol_processor_tail_sampling_spool_rejected_backpressure",
+		"otelcol_processor_tail_sampling_spool_delivery_failures",
+		"otelcol_processor_tail_sampling_spool_released_unreadable",
+		"otelcol_processor_tail_sampling_spool_restore_duration",
+	} {
+		require.Contains(t, got, name, "missing spool metric %s", name)
+	}
+	require.Positive(t, got["otelcol_processor_tail_sampling_spool_disk_bytes"])
+	require.EqualValues(t, 1, got["otelcol_processor_tail_sampling_spool_live_records"])
+	require.GreaterOrEqual(t, got["otelcol_processor_tail_sampling_spool_restore_duration"], int64(0))
+
+	// After Shutdown, async spool callbacks must be unregistered so collecting
+	// does not read from a stopped spool or emit the async gauges.
+	require.NoError(t, p.Shutdown(t.Context()))
+	after := collectSpoolMetrics()
+	require.NotContains(t, after, "otelcol_processor_tail_sampling_spool_disk_bytes")
+	require.NotContains(t, after, "otelcol_processor_tail_sampling_spool_live_records")
 }

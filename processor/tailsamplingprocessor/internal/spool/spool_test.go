@@ -6,6 +6,7 @@
 package spool
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -1615,4 +1616,411 @@ func TestCheckpointStoppingBeforeWriteErrorDoesNotFatal(t *testing.T) {
 	s.checkpoint(cut)
 	require.False(t, fatalCalled.Load(), "stopping checkpoint must not trigger fatalLocked on write error")
 	require.NoError(t, s.Stop())
+}
+
+type countingWriter struct {
+	writes atomic.Int64
+	bytes  atomic.Int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.writes.Add(1)
+	w.bytes.Add(int64(len(p)))
+	return len(p), nil
+}
+
+func TestOnFatalConcurrentReadFailureDoesNotFlushWAL(t *testing.T) {
+	dir := t.TempDir()
+	fatalCh := make(chan error, 1)
+	cfg := testConfig(dir)
+	cfg.ReadRetries = 0
+	cfg.OnFatal = func(err error) {
+		select {
+		case fatalCh <- err:
+		default:
+		}
+	}
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	tid := pcommon.TraceID{0x42}
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{0x42})
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	// Hold worker inside readAt while another path triggers fatalLocked.
+	readEntered := make(chan struct{})
+	releaseRead := make(chan struct{})
+	s.readAt = func(*segment, []byte, int64) (int, error) {
+		close(readEntered)
+		<-releaseRead
+		return 0, io.ErrUnexpectedEOF
+	}
+	s.Start()
+	<-readEntered
+
+	// Swap WAL writer to a spy after triggering fatalLocked so any subsequent
+	// WAL append or flush by the concurrently failing worker is immediately caught.
+	spy := &countingWriter{}
+	s.mu.Lock()
+	s.fatalLocked("simulated disk EIO", logPath(dir), errors.New("EIO"))
+	s.log.w = bufio.NewWriterSize(spy, 1)
+	s.mu.Unlock()
+
+	select {
+	case <-fatalCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnFatal was not called")
+	}
+
+	close(releaseRead)
+	require.Error(t, s.Stop())
+	require.Zero(t, spy.writes.Load(), "fatal spool must never write or flush WAL on concurrent read failure")
+	require.Zero(t, spy.bytes.Load())
+	require.Zero(t, s.Stats().ReleasedUnreadable)
+}
+
+type cancelOnSecondAttemptSink struct {
+	calls        atomic.Int32
+	onSecondCall func()
+}
+
+func (*cancelOnSecondAttemptSink) Capabilities() consumer.Capabilities {
+	return consumer.Capabilities{}
+}
+
+func (s *cancelOnSecondAttemptSink) ConsumeTraces(ctx context.Context, _ ptrace.Traces) error {
+	if s.calls.Add(1) == 1 {
+		return errors.New("transient error")
+	}
+	if s.onSecondCall != nil {
+		s.onSecondCall()
+	}
+	<-ctx.Done()
+	// Hold slightly past MaxDeliveryRetryDuration after shutdown cancels ctx
+	// to verify stopCtx.Err() still takes precedence over retry timeout.
+	time.Sleep(120 * time.Millisecond)
+	return ctx.Err()
+}
+
+func TestDeliveryStopDuringRetryDoesNotDropRecord(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.MaxDeliveryRetryDuration = 100 * time.Millisecond
+
+	secondAttempt := make(chan struct{})
+	sink := &cancelOnSecondAttemptSink{
+		onSecondCall: func() {
+			close(secondAttempt)
+		},
+	}
+	s, _, err := Open(cfg, zap.NewNop(), sink)
+	require.NoError(t, err)
+
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	tid := pcommon.TraceID{0x55}
+	sid := pcommon.SpanID{0x55}
+	sp.SetTraceID(tid)
+	sp.SetSpanID(sid)
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+	s.Start()
+
+	// Wait for the 2nd attempt (after the 50ms backoff, before 100ms deadline),
+	// then stop the spool so stopCtx is canceled before the call returns.
+	<-secondAttempt
+	require.NoError(t, s.Stop())
+
+	// Reopen with a healthy sink: the record must NOT have been committed/dropped
+	// during shutdown and must be delivered on restart.
+	healthy := &spanSink{spans: map[pcommon.SpanID]int{}}
+	s2, _, err := Open(cfg, zap.NewNop(), healthy)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	s2.Start()
+	require.Eventually(t, func() bool {
+		return s2.Stats().Delivered == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	healthy.mu.Lock()
+	require.Equal(t, 1, healthy.spans[sid])
+	healthy.mu.Unlock()
+}
+
+func TestFinishReplayDoesNotDeleteSegmentBeforeSnapshotInstall(t *testing.T) {
+	dir := t.TempDir()
+	fatalCalled := atomic.Bool{}
+	cfg := testConfig(dir)
+	cfg.OnFatal = func(error) { fatalCalled.Store(true) }
+
+	// Write a WAL containing a zero-assoc record with no frameCommit (as an
+	// older release could produce before shutdown).
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	td := ptrace.NewTraces()
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+	raw = append(raw, 1, 2, 3, 4)
+	s.mu.Lock()
+	seg := s.active
+	_, err = seg.f.WriteAt(raw, 0)
+	require.NoError(t, err)
+	seg.size = int64(len(raw))
+	require.NoError(t, s.log.append(&frame{
+		kind: frameRecord, seq: 1, seg: seg.id, off: 0, length: uint32(len(raw)), arrival: time.Now().UnixNano(),
+	}))
+	require.NoError(t, s.log.flush())
+	segFile := segmentPath(dir, seg.id)
+	s.mu.Unlock()
+	require.NoError(t, s.Stop())
+
+	// Force writeSnapshot inside Open() to fail by occupying spool.log.tmp.
+	tmp := logPath(dir) + ".tmp"
+	require.NoError(t, os.Mkdir(tmp, 0o700))
+
+	_, _, err = Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.Error(t, err)
+	require.False(t, fatalCalled.Load(), "Open failure must return error, not invoke OnFatal")
+	_, statErr := os.Stat(segFile)
+	require.NoError(t, statErr, "segment file must not be deleted before snapshot replaces WAL")
+
+	// Unblock snapshot installation: next Open succeeds with zero unreadable records
+	// and reclaims the obsolete segment after installLocked.
+	require.NoError(t, os.Remove(tmp))
+	s2, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	require.Zero(t, s2.Stats().ReleasedUnreadable)
+	_, statErr = os.Stat(segFile)
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "obsolete segment should be removed after snapshot install")
+}
+
+func TestDecisionWALOrderDoesNotSplitTraceOnTruncation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.CheckpointBytes = 0
+	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+
+	tid := pcommon.TraceID{0x77, 0x88}
+	mkRaw := func(sid byte) []byte {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(tid)
+		sp.SetSpanID(pcommon.SpanID{sid})
+		b, mErr := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+		require.NoError(t, mErr)
+		return b
+	}
+	r1, err := s.Register(t.Context(), mkRaw(1), []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	r2, err := s.Register(t.Context(), mkRaw(2), []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+
+	var p Pending
+	s.Begin(r1)
+	s.Attach(&p, r1, 0)
+	s.End(r1)
+	s.Begin(r2)
+	s.Attach(&p, r2, 0)
+	s.Decide(&p, tid, false)
+	s.Flush()
+	require.NoError(t, s.Stop())
+
+	// Inspect WAL frame order: frameDrop must precede frameLate for r2, and
+	// truncating right after frameDrop must drop r1 and preserve tid->Drop in Memo.
+	f, err := os.Open(logPath(dir))
+	require.NoError(t, err)
+	var kinds []byte
+	var dropEnd int64
+	var curOff int64
+	_, err = readLog(f, func(fr frame) error {
+		kinds = append(kinds, fr.kind)
+		curOff += int64(8 + len(fr.encode(nil)))
+		if fr.kind == frameDrop && dropEnd == 0 {
+			dropEnd = curOff
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	dropIdx := -1
+	lateIdx := -1
+	for i, k := range kinds {
+		if k == frameDrop && dropIdx == -1 {
+			dropIdx = i
+		}
+		if k == frameLate && lateIdx == -1 {
+			lateIdx = i
+		}
+	}
+	require.NotEqual(t, -1, dropIdx)
+	require.NotEqual(t, -1, lateIdx)
+	require.Less(t, dropIdx, lateIdx, "frameDrop must be logged before frameLate")
+
+	require.NoError(t, os.Truncate(logPath(dir), dropEnd))
+	s2, rec, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+	// r1 must already be settled as dropped (not refed), and Memo must carry tid->Drop for r2.
+	for _, rr := range rec.Refeed {
+		require.NotEqual(t, r1.Seq(), rr.Record.Seq(), "r1 must not be refed after frameDrop")
+	}
+	var foundDrop bool
+	for _, m := range rec.Memo {
+		if m.ID == tid && !m.Keep {
+			foundDrop = true
+		}
+	}
+	require.True(t, foundDrop, "Memo must contain drop decision for tid")
+}
+
+type mutatingPartialSink struct {
+	mu      sync.Mutex
+	calls   int
+	gotAttr []string
+	gotIDs  [][]pcommon.SpanID
+}
+
+func (*mutatingPartialSink) Capabilities() consumer.Capabilities {
+	return consumer.Capabilities{MutatesData: true}
+}
+
+func (s *mutatingPartialSink) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	var ids []pcommon.SpanID
+	for _, rs := range td.ResourceSpans().All() {
+		for _, ss := range rs.ScopeSpans().All() {
+			for _, sp := range ss.Spans().All() {
+				ids = append(ids, sp.SpanID())
+				val, _ := sp.Attributes().Get("secret")
+				s.gotAttr = append(s.gotAttr, val.Str())
+				// Simulate a downstream attributes(hash) processor mutating in-place.
+				sp.Attributes().PutStr("secret", "hashed("+val.Str()+")")
+			}
+		}
+	}
+	s.gotIDs = append(s.gotIDs, ids)
+	if s.calls == 1 {
+		// Return only the 2nd span as failed (already mutated in-place).
+		failed := ptrace.NewTraces()
+		td.CopyTo(failed)
+		failed.ResourceSpans().At(0).ScopeSpans().At(0).Spans().RemoveIf(func(sp ptrace.Span) bool {
+			return sp.SpanID() == pcommon.SpanID{1}
+		})
+		return consumererror.NewTraces(errors.New("partial failure"), failed)
+	}
+	return nil
+}
+
+func TestPartialRetryReconstructsFromPristineStoredBytes(t *testing.T) {
+	dir := t.TempDir()
+	sink := &mutatingPartialSink{}
+	s, _, err := Open(testConfig(dir), zap.NewNop(), sink)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	tid := pcommon.TraceID{0x61}
+	td := ptrace.NewTraces()
+	spans := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+	sp1 := spans.AppendEmpty()
+	sp1.SetTraceID(tid)
+	sp1.SetSpanID(pcommon.SpanID{1})
+	sp1.Attributes().PutStr("secret", "raw-1")
+	sp2 := spans.AppendEmpty()
+	sp2.SetTraceID(tid)
+	sp2.SetSpanID(pcommon.SpanID{2})
+	sp2.Attributes().PutStr("secret", "raw-2")
+
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	require.Eventually(t, func() bool {
+		return s.Stats().Delivered == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Equal(t, 2, sink.calls)
+	// 1st call saw both spans; 2nd call retried ONLY span 2 with pristine "raw-2" (not "hashed(raw-2)").
+	require.Equal(t, []pcommon.SpanID{{1}, {2}}, sink.gotIDs[0])
+	require.Equal(t, []pcommon.SpanID{{2}}, sink.gotIDs[1])
+	require.Equal(t, []string{"raw-1", "raw-2", "raw-2"}, sink.gotAttr)
+}
+
+type blockingSecondCallSink struct {
+	calls atomic.Int32
+}
+
+func (*blockingSecondCallSink) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+
+func (s *blockingSecondCallSink) ConsumeTraces(ctx context.Context, _ ptrace.Traces) error {
+	if s.calls.Add(1) == 1 {
+		return errors.New("initial transient failure")
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestMaxDeliveryRetryDurationBoundsBlockingConsumer(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.MaxDeliveryRetryDuration = 120 * time.Millisecond
+	s, _, err := Open(cfg, zap.NewNop(), &blockingSecondCallSink{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	s.Start()
+
+	tid := pcommon.TraceID{0x91}
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(tid)
+	sp.SetSpanID(pcommon.SpanID{0x91})
+	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	require.NoError(t, err)
+
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: tid}}, time.Now(), nil)
+	require.NoError(t, err)
+	var p Pending
+	s.Begin(r)
+	s.Attach(&p, r, 0)
+	s.End(r)
+	s.Decide(&p, tid, true)
+
+	// Even though the 2nd ConsumeTraces call blocks waiting on ctx.Done(),
+	// the retry deadline must cancel it and commit/drop the record promptly.
+	require.Eventually(t, func() bool {
+		st := s.Stats()
+		return st.LiveRecords == 0 && st.Committed == 1 && st.DeliveryFailures > 0
+	}, 3*time.Second, 10*time.Millisecond)
 }

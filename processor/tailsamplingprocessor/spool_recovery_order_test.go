@@ -539,9 +539,10 @@ func TestRecoveryAliasWALPrefixes(t *testing.T) {
 	wal, err := os.ReadFile(filepath.Join(seed, "spool.log"))
 	require.NoError(t, err)
 
-	// Expected exported span IDs by the last intact frame. The L frame
-	// settles D itself. Only the following D frame caches the decision for F.
-	// At limit one, a new pending instance can evict U before its decision.
+	// Expected exported span IDs by the last intact frame. The D frame
+	// precedes L so caching D's decision and settling its beyond-watermark
+	// association cannot be split across a WAL truncation; both D and F
+	// inherit the drop as soon as D is durable.
 	type prefix struct {
 		name          string
 		kind          byte
@@ -550,8 +551,8 @@ func TestRecoveryAliasWALPrefixes(t *testing.T) {
 	frames := []prefix{
 		{"header", 'H', "", ""}, {"watermark", 'W', "", ""},
 		{"registered", 'T', "U", ""}, {"attached_U", 'A', "U", ""},
-		{"attached_D", 'A', "U", ""}, {"settled_D", 'L', "UF", "F"},
-		{"cached_D", 'D', "U", "U"},
+		{"attached_D", 'A', "U", ""}, {"cached_D", 'D', "U", "U"},
+		{"settled_D", 'L', "U", "U"},
 	}
 	copyPrefix := func(t *testing.T, data []byte) string {
 		t.Helper()

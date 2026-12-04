@@ -472,11 +472,11 @@ func (s *Spool) registerWithRoom(ctx context.Context, raw []byte, assocs []Assoc
 		assocs: assocs, state: state, open: len(assocs),
 	}
 	s.nextSeq++
-	if err := s.log.append(&frame{kind: frameRecord, seq: r.seq, seg: seg.id, off: off, length: r.length, arrival: r.arrival, assocs: assocs}); err != nil {
+	if err := s.appendLogLocked(&frame{kind: frameRecord, seq: r.seq, seg: seg.id, off: off, length: r.length, arrival: r.arrival, assocs: assocs}); err != nil {
 		s.fatalLocked("append registration", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
 		return nil, s.fatalErr
 	}
-	if err := s.log.flush(); err != nil {
+	if err := s.flushLogLocked(); err != nil {
 		s.fatalLocked("flush registration", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
 		return nil, s.fatalErr
 	}
@@ -552,6 +552,9 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 	for _, seg := range s.segs {
 		if seg != s.active && seg.refs == 0 && seg.writers == 0 && !seg.syncing {
 			s.removeSegmentLocked(seg)
+			if s.fatalErr != nil {
+				return s.fatalErr
+			}
 		}
 	}
 	if s.diskBytes+incoming <= s.cfg.MaxDiskBytes {
@@ -563,6 +566,9 @@ func (s *Spool) evictReadyForDiskLocked(incoming int64) error {
 	if s.active.size > 0 && s.active.refs == 0 && s.active.writers == 0 {
 		if err := s.rotate(); err != nil {
 			s.logger.Warn("Failed to rotate unreferenced active segment", zap.Uint32("segment", s.active.id), zap.Error(err))
+		}
+		if s.fatalErr != nil {
+			return s.fatalErr
 		}
 		if s.diskBytes+incoming <= s.cfg.MaxDiskBytes {
 			return nil
@@ -859,10 +865,6 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 	if keep {
 		kind = frameKeep
 	}
-	s.logBeyondWatermarkLocked(p, keep)
-	if s.fatalErr != nil {
-		return
-	}
 	first := p.refs[0]
 	enter := Position{first.rec.seq, uint32(first.idx)}
 	// Get/Put-only caches use FIFO in the WAL mirror. Persist that victim
@@ -877,7 +879,14 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 			displaced = &victim
 		}
 	}
+	// Append the trace-wide decision frame before any per-association frameLate
+	// for the current record so a WAL truncation between frames can never leave
+	// earlier records pending while dropping a later record of the same trace.
 	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id, enter: enter, displaced: displaced})
+	if s.fatalErr != nil {
+		return
+	}
+	s.logBeyondWatermarkLocked(p, keep)
 	if s.fatalErr != nil {
 		return
 	}
@@ -961,11 +970,35 @@ func (s *Spool) Flush() {
 	if s.fatalErr != nil {
 		return
 	}
-	if err := s.log.flush(); err != nil {
+	if err := s.flushLogLocked(); err != nil {
 		s.fatalLocked("flush WAL", logPath(s.cfg.Directory), err)
 		return
 	}
 	s.maybeCheckpointLocked()
+}
+
+// appendLogLocked is the single checked WAL append gate; it refuses to touch
+// s.log once a fatal persistence error has occurred.
+func (s *Spool) appendLogLocked(f *frame) error {
+	if s.fatalErr != nil {
+		return s.fatalErr
+	}
+	if s.log == nil {
+		return nil
+	}
+	return s.log.append(f)
+}
+
+// flushLogLocked is the single checked WAL flush gate; it refuses to flush
+// buffered frames once a fatal persistence error has occurred.
+func (s *Spool) flushLogLocked() error {
+	if s.fatalErr != nil {
+		return s.fatalErr
+	}
+	if s.log == nil {
+		return nil
+	}
+	return s.log.flush()
 }
 
 // Stats returns a snapshot of the counters.
@@ -988,7 +1021,7 @@ func (s *Spool) appendLocked(f *frame) {
 	if s.log == nil || s.fatalErr != nil {
 		return
 	}
-	if err := s.log.append(f); err != nil {
+	if err := s.appendLogLocked(f); err != nil {
 		s.fatalLocked("append WAL frame", logPath(s.cfg.Directory), err, zap.Uint8("kind", f.kind), zap.Uint64("seq", f.seq))
 	}
 }
@@ -1066,7 +1099,14 @@ func (s *Spool) releaseLocked(r *Record) {
 	delete(s.records, r.seq)
 	s.stats.Committed++
 	r.seg.refs--
-	if r.seg.refs == 0 && r.seg != s.active && s.log != nil {
+	if s.log == nil {
+		// During WAL replay, clear association slices of committed records so
+		// they are eligible for GC before finishReplay compacts s.ready.
+		r.assocs = nil
+		r.state = nil
+		return
+	}
+	if r.seg.refs == 0 && s.active != nil && r.seg != s.active {
 		s.removeSegmentLocked(r.seg)
 	}
 }

@@ -4,11 +4,13 @@
 package spool // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/spool"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 )
@@ -153,13 +155,17 @@ func (s *Spool) worker() {
 			if s.fatalErr != nil {
 				break
 			}
-			if err := s.log.flush(); err != nil {
+			if err := s.flushLogLocked(); err != nil {
 				s.fatalLocked("flush delivery commit", logPath(s.cfg.Directory), err, zap.Uint64("seq", r.seq))
 				break
 			}
 			s.releaseLocked(r)
 			s.maybeCheckpointLocked()
 		case readErr != nil:
+			if s.fatalErr != nil {
+				s.ready = append(s.ready, r)
+				break
+			}
 			s.readFailedLocked(r, readErr)
 		default:
 			s.ready = append(s.ready, r)
@@ -172,6 +178,9 @@ func (s *Spool) worker() {
 // readFailedLocked schedules another delivery attempt of a record that could
 // not be read, or releases it once it is not to be read again.
 func (s *Spool) readFailedLocked(r *Record, err error) {
+	if s.fatalErr != nil {
+		return
+	}
 	if !s.retryReadLocked(r, err) {
 		s.releaseUnreadableLocked(r, err)
 		return
@@ -206,7 +215,7 @@ func (s *Spool) releaseUnreadableLocked(r *Record, err error) {
 
 // Open calls this directly so startup I/O failures propagate to its caller.
 func (s *Spool) commitUnreadableLocked(r *Record, err error) error {
-	if r.done {
+	if r.done || s.fatalErr != nil {
 		return nil
 	}
 	s.logger.Error("Releasing unreadable tail spool record",
@@ -215,23 +224,17 @@ func (s *Spool) commitUnreadableLocked(r *Record, err error) error {
 		zap.Error(err))
 	for i, st := range r.state {
 		if st == unsettled || st == pending {
-			if err := s.log.append(&frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: false}); err != nil {
+			if err := s.appendLogLocked(&frame{kind: frameLate, seq: r.seq, idx: uint32(i), keep: false}); err != nil {
 				return err
 			}
 			r.state[i] = dropped
 		}
 	}
 	r.open = 0
-	for i, x := range s.ready {
-		if x == r {
-			s.ready = append(s.ready[:i], s.ready[i+1:]...)
-			break
-		}
-	}
-	if err := s.log.append(&frame{kind: frameCommit, seq: r.seq}); err != nil {
+	if err := s.appendLogLocked(&frame{kind: frameCommit, seq: r.seq}); err != nil {
 		return err
 	}
-	if err := s.log.flush(); err != nil {
+	if err := s.flushLogLocked(); err != nil {
 		return err
 	}
 	s.stats.ReleasedUnreadable++
@@ -309,17 +312,30 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		return false, err
 	}
 	spans := filterKept(td, keep)
-	var partialBase *ptrace.Traces
+	var partialKeys map[spanKey]struct{}
+	var partialCount int
 	var retryStart time.Time
+	var retryDeadline time.Time
 	backoff := 50 * time.Millisecond
 	for {
-		err := s.next.ConsumeTraces(s.stopCtx, td)
+		callCtx := s.stopCtx
+		var cancel context.CancelFunc
+		if !retryDeadline.IsZero() {
+			callCtx, cancel = context.WithDeadline(s.stopCtx, retryDeadline)
+		}
+		err := s.next.ConsumeTraces(callCtx, td)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			s.mu.Lock()
 			s.stats.Delivered++
 			s.stats.DeliveredSpans += uint64(spans)
 			s.mu.Unlock()
 			return true, nil
+		}
+		if s.stopCtx.Err() != nil {
+			return false, nil
 		}
 		if allPermanent(err) {
 			s.mu.Lock()
@@ -332,7 +348,8 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		if s.cfg.MaxDeliveryRetryDuration > 0 {
 			if retryStart.IsZero() {
 				retryStart = time.Now()
-			} else if time.Since(retryStart) >= s.cfg.MaxDeliveryRetryDuration {
+				retryDeadline = retryStart.Add(s.cfg.MaxDeliveryRetryDuration)
+			} else if !time.Now().Before(retryDeadline) {
 				s.mu.Lock()
 				s.stats.DeliveryFailures++
 				s.mu.Unlock()
@@ -356,9 +373,13 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 					s.mu.Unlock()
 					return true, nil
 				}
-				cloned := ptrace.NewTraces()
-				remaining.CopyTo(cloned)
-				partialBase = &cloned
+				if keys, ok := collectSpanKeys(remaining); ok {
+					partialKeys = keys
+					partialCount = len(keys)
+				} else {
+					partialKeys = nil
+					partialCount = 0
+				}
 			}
 		}
 		s.mu.Lock()
@@ -388,20 +409,35 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 				zap.Uint64("suppressed_failures", suppressed),
 				zap.Error(err))
 		}
-		if !s.sleepWithStop(backoff) {
+		sleepDur := backoff
+		if !retryDeadline.IsZero() {
+			rem := time.Until(retryDeadline)
+			if rem <= 0 {
+				s.mu.Lock()
+				s.stats.DeliveryFailures++
+				s.mu.Unlock()
+				s.logger.Error("Tail spool delivery retry duration exceeded, dropping record",
+					zap.Uint64("seq", r.seq),
+					zap.Int("spans", spans),
+					zap.Duration("elapsed", time.Since(retryStart)),
+					zap.Duration("max_delivery_retry_duration", s.cfg.MaxDeliveryRetryDuration),
+					zap.Error(err))
+				return true, nil
+			}
+			sleepDur = min(sleepDur, rem)
+		}
+		if !s.sleepWithStop(sleepDur) {
 			return false, nil
 		}
 		backoff = min(2*backoff, time.Second)
-		if partialBase != nil {
-			td = ptrace.NewTraces()
-			partialBase.CopyTo(td)
-		} else {
-			// A consumer may have modified td before failing; start from the
-			// stored bytes again.
-			if td, err = s.readRecord(r); err != nil {
-				return false, err
-			}
-			spans = filterKept(td, keep)
+		// Always reconstruct from the pristine stored bytes so downstream
+		// processors (e.g. attributes hash/transform) are never applied twice.
+		if td, err = s.readRecord(r); err != nil {
+			return false, err
+		}
+		spans = filterKept(td, keep)
+		if partialKeys != nil && countMatchingSpans(td, partialKeys) == partialCount {
+			spans = filterSpansByKeys(td, partialKeys)
 		}
 	}
 }
@@ -466,6 +502,63 @@ func filterKept(td ptrace.Traces, keep map[Assoc]struct{}) int {
 		rs.ScopeSpans().RemoveIf(func(ss ptrace.ScopeSpans) bool {
 			ss.Spans().RemoveIf(func(span ptrace.Span) bool {
 				_, ok := keep[Assoc{ID: span.TraceID(), Resource: ri}]
+				return !ok
+			})
+			n += ss.Spans().Len()
+			return ss.Spans().Len() == 0
+		})
+		return rs.ScopeSpans().Len() == 0
+	})
+	return n
+}
+
+type spanKey struct {
+	traceID pcommon.TraceID
+	spanID  pcommon.SpanID
+}
+
+// collectSpanKeys extracts unique non-empty (TraceID, SpanID) keys from td.
+// It returns ok=false if any span lacks a SpanID or keys collide, signaling
+// the caller to fall back to the full pristine sampled batch.
+func collectSpanKeys(td ptrace.Traces) (map[spanKey]struct{}, bool) {
+	keys := make(map[spanKey]struct{}, td.SpanCount())
+	for _, rs := range td.ResourceSpans().All() {
+		for _, ss := range rs.ScopeSpans().All() {
+			for _, sp := range ss.Spans().All() {
+				if sp.SpanID().IsEmpty() {
+					return nil, false
+				}
+				k := spanKey{traceID: sp.TraceID(), spanID: sp.SpanID()}
+				if _, dup := keys[k]; dup {
+					return nil, false
+				}
+				keys[k] = struct{}{}
+			}
+		}
+	}
+	return keys, len(keys) > 0
+}
+
+func countMatchingSpans(td ptrace.Traces, keys map[spanKey]struct{}) int {
+	var n int
+	for _, rs := range td.ResourceSpans().All() {
+		for _, ss := range rs.ScopeSpans().All() {
+			for _, sp := range ss.Spans().All() {
+				if _, ok := keys[spanKey{traceID: sp.TraceID(), spanID: sp.SpanID()}]; ok {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+func filterSpansByKeys(td ptrace.Traces, keys map[spanKey]struct{}) int {
+	var n int
+	td.ResourceSpans().RemoveIf(func(rs ptrace.ResourceSpans) bool {
+		rs.ScopeSpans().RemoveIf(func(ss ptrace.ScopeSpans) bool {
+			ss.Spans().RemoveIf(func(sp ptrace.Span) bool {
+				_, ok := keys[spanKey{traceID: sp.TraceID(), spanID: sp.SpanID()}]
 				return !ok
 			})
 			n += ss.Spans().Len()
