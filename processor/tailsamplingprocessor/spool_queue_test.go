@@ -41,21 +41,21 @@ func numberedSpan(i int) ptrace.Traces {
 func TestSpoolWaitsWhileLoopIsBusy(t *testing.T) {
 	sink := newSpanCounter()
 	p, c := newAlwaysSampleSpool(t, sink)
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 	sp := spoolOf(p)
 	limit := runtime.NumCPU()
 
 	unblock := blockLoop(c)
 	for i := range limit {
-		require.NoError(t, p.ConsumeTraces(context.Background(), numberedSpan(i)))
+		require.NoError(t, p.ConsumeTraces(t.Context(), numberedSpan(i)))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	require.ErrorIs(t, p.ConsumeTraces(ctx, numberedSpan(limit)), context.DeadlineExceeded)
 	require.EqualValues(t, limit, sp.Stats().Registered)
 
 	consumed := make(chan error, 1)
-	go func() { consumed <- p.ConsumeTraces(context.Background(), numberedSpan(limit)) }()
+	go func() { consumed <- p.ConsumeTraces(t.Context(), numberedSpan(limit)) }()
 	select {
 	case err := <-consumed:
 		require.FailNow(t, "acknowledged while the loop was behind", "%v", err)
@@ -78,15 +78,15 @@ func TestSpoolKeepsArrivalOfWaitingRecords(t *testing.T) {
 	p, c := newAlwaysSampleSpool(t, newSpanCounter(), func(cfg *Config) {
 		cfg.DecisionWait = 3 * time.Second
 	})
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 	sp := spoolOf(p)
 
 	unblock := blockLoop(c)
-	require.NoError(t, p.ConsumeTraces(context.Background(), singleSpan(1)))
+	require.NoError(t, p.ConsumeTraces(t.Context(), singleSpan(1)))
 	time.Sleep(2100 * time.Millisecond)
 	unblock()
 	waitSpoolTaken(t, p)
-	require.NoError(t, p.ConsumeTraces(context.Background(), singleSpan(2)))
+	require.NoError(t, p.ConsumeTraces(t.Context(), singleSpan(2)))
 	require.Eventually(t, func() bool { return sp.Stats().PendingTraces == 2 }, 5*time.Second, time.Millisecond)
 
 	// The first trace waited two of its three seconds before it was
@@ -126,12 +126,12 @@ func TestSpoolDropsUndecodableRecord(t *testing.T) {
 		cfg.PolicyCfgs = []PolicyCfg{{sharedPolicyCfg: sharedPolicyCfg{Name: "errors", Type: StatusCode, StatusCodeCfg: StatusCodeCfg{StatusCodes: []string{"ERROR"}}}}}
 		cfg.Spool = &SpoolConfig{Directory: t.TempDir(), ReadRetries: 3}
 	})
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 	sp := spoolOf(p)
 
-	require.NoError(t, p.ConsumeTraces(context.Background(), spanOf(1, 1, false)))
-	require.NoError(t, p.ConsumeTraces(context.Background(), deepSpan(2, 2, true)))
-	require.NoError(t, p.ConsumeTraces(context.Background(), spanOf(1, 3, true)))
+	require.NoError(t, p.ConsumeTraces(t.Context(), spanOf(1, 1, false)))
+	require.NoError(t, p.ConsumeTraces(t.Context(), deepSpan(2, 2, true)))
+	require.NoError(t, p.ConsumeTraces(t.Context(), spanOf(1, 3, true)))
 	waitSpoolTaken(t, p)
 	for range 4 {
 		c.waitForTick()
@@ -158,10 +158,10 @@ func TestSpoolTickWhileWaitingForSpace(t *testing.T) {
 		cfg.BlockOnOverflow = true
 		cfg.DecisionCache = DecisionCacheConfig{SampledCacheSize: 10, NonSampledCacheSize: 10}
 	})
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 
 	for i := range 3 {
-		require.NoError(t, p.ConsumeTraces(context.Background(), singleSpan(byte(i+1))))
+		require.NoError(t, p.ConsumeTraces(t.Context(), singleSpan(byte(i+1))))
 	}
 	require.Eventually(t, func() bool {
 		spans, _ := sink.snapshot()

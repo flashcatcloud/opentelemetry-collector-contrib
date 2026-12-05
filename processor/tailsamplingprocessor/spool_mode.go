@@ -159,8 +159,8 @@ func (tsp *tailSamplingSpanProcessor) consumeSpooled(ctx context.Context, td ptr
 	if err != nil {
 		return err
 	}
-	if err := tsp.spool.CheckSize(len(data)); err != nil {
-		return err
+	if sizeErr := tsp.spool.CheckSize(len(data)); sizeErr != nil {
+		return sizeErr
 	}
 	// Copy spans instead of moving them out of td so that a retryable failure
 	// in RegisterAdmitted (e.g. MaxDiskBytes backpressure or a write error)

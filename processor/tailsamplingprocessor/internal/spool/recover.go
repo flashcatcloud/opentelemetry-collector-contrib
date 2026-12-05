@@ -273,11 +273,11 @@ func Open(cfg Config, logger *zap.Logger, next consumer.Traces) (*Spool, *Recove
 			zap.Int64("truncated_from", info.Size()),
 			zap.Int64("truncated_to", end))
 	}
-	if err := f.Truncate(end); err != nil {
+	if err = f.Truncate(end); err != nil {
 		f.Close()
 		return nil, nil, err
 	}
-	if _, err := f.Seek(end, io.SeekStart); err != nil {
+	if _, err = f.Seek(end, io.SeekStart); err != nil {
 		f.Close()
 		return nil, nil, err
 	}
@@ -583,11 +583,12 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 				open = append(open, i)
 			}
 		}
-		if len(open) > 0 {
+		switch {
+		case len(open) > 0:
 			rec.Refeed = append(rec.Refeed, RefeedRecord{Record: r, Assocs: open, ProcessedPrefix: r.processedPrefix(s.processed)})
-		} else if r.keeps > 0 {
+		case r.keeps > 0:
 			r.compactReady()
-		} else {
+		default:
 			// Zero-association or all-dropped record whose frameCommit had not
 			// flushed before shutdown: release now so it is not persisted into
 			// the new snapshot and does not pin its segment forever.
@@ -619,8 +620,8 @@ func (s *Spool) finishReplay() (*Recovered, error) {
 		if !ok {
 			continue
 		}
-		id, err := strconv.ParseUint(name, 16, 32)
-		if err != nil {
+		id, parseErr := strconv.ParseUint(name, 16, 32)
+		if parseErr != nil {
 			continue
 		}
 		maxID = max(maxID, uint32(id))

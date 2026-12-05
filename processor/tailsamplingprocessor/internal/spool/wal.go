@@ -119,10 +119,6 @@ func appendBool(b []byte, v bool) []byte {
 	return append(b, 0)
 }
 
-func decodeFrame(p []byte) (frame, error) {
-	return decodeVersion(p, walVersion)
-}
-
 func decodeVersion(p []byte, version uint32) (frame, error) {
 	if len(p) == 0 {
 		return frame{}, errCorrupt
@@ -263,12 +259,13 @@ func (l *logWriter) flush() error { return l.w.Flush() }
 // calls, ends the log; a checksum mismatch is reported as corruption.
 func readLog(r io.Reader, fn func(frame) error) (int64, error) {
 	fileSize := int64(-1)
-	if st, ok := r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		if info, err := st.Stat(); err == nil {
+	switch v := r.(type) {
+	case interface{ Stat() (os.FileInfo, error) }:
+		if info, err := v.Stat(); err == nil {
 			fileSize = info.Size()
 		}
-	} else if lr, ok := r.(interface{ Len() int }); ok {
-		fileSize = int64(lr.Len())
+	case interface{ Len() int }:
+		fileSize = int64(v.Len())
 	}
 	br := bufio.NewReaderSize(r, 1<<20)
 	version := uint32(walVersion)

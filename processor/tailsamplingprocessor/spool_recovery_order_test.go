@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -117,8 +116,10 @@ func TestRecoveredCacheMembershipAndWriteOrder(t *testing.T) {
 			restart, insert bool
 			want            string
 		}{
-			{"ABAC", true, false, "AC"}, {"ABAC", true, true, "CD"},
-			{"ACA", false, true, "AD"}, {"ACA", true, true, "CD"},
+			{"ABAC", true, false, "AC"},
+			{"ABAC", true, true, "CD"},
+			{"ACA", false, true, "AD"},
+			{"ACA", true, true, "CD"},
 		} {
 			cfg := orderConfig(t.TempDir(), 8)
 			if keep {
@@ -387,16 +388,14 @@ func runRecoveryChild(t *testing.T, name, dir string, extraEnv ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+name+"$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+name+"$") //nolint:gosec // test re-executes itself
 	cmd.Env = append(os.Environ(), crashDirEnv+"="+dir)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, ctx.Err())
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit, "%s", out)
-	if runtime.GOOS != "windows" {
-		require.Equal(t, -1, exit.ExitCode(), "%s", out)
-	}
+	require.Equal(t, -1, exit.ExitCode(), "%s", out)
 	require.Contains(t, string(out), "reached recovery boundary")
 }
 
@@ -549,9 +548,12 @@ func TestRecoveryAliasWALPrefixes(t *testing.T) {
 		atFour, atOne string
 	}
 	frames := []prefix{
-		{"header", 'H', "", ""}, {"watermark", 'W', "", ""},
-		{"registered", 'T', "U", ""}, {"attached_U", 'A', "U", ""},
-		{"attached_D", 'A', "U", ""}, {"cached_D", 'D', "U", "U"},
+		{"header", 'H', "", ""},
+		{"watermark", 'W', "", ""},
+		{"registered", 'T', "U", ""},
+		{"attached_U", 'A', "U", ""},
+		{"attached_D", 'A', "U", ""},
+		{"cached_D", 'D', "U", "U"},
 		{"settled_D", 'L', "U", "U"},
 	}
 	copyPrefix := func(t *testing.T, data []byte) string {

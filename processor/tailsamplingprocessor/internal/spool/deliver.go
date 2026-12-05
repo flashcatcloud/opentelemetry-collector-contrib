@@ -363,8 +363,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			}
 		}
 		if !isMultiError(err) {
-			var partial consumererror.Traces
-			if errors.As(err, &partial) {
+			if partial, ok := errors.AsType[consumererror.Traces](err); ok {
 				remaining := partial.Data()
 				if remaining.SpanCount() == 0 {
 					s.mu.Lock()

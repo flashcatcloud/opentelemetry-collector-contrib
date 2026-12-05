@@ -353,12 +353,18 @@ func TestExtractGrokPatternsDynamicConcurrent(t *testing.T) {
 			for i := range 25 {
 				tc := cases[(id+i)%len(cases)]
 				res, callErr := exprFunc(t.Context(), tc.in)
-				require.NoError(t, callErr)
+				if !assert.NoError(t, callErr) {
+					return
+				}
 				m, ok := res.(pcommon.Map)
-				require.True(t, ok)
+				if !assert.True(t, ok) {
+					return
+				}
 				v, exists := m.Get(tc.key)
-				require.True(t, exists)
-				require.Equal(t, tc.val, v.Str())
+				if !assert.True(t, exists) {
+					return
+				}
+				assert.Equal(t, tc.val, v.Str())
 			}
 		}(g)
 	}

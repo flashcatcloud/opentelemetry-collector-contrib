@@ -382,6 +382,50 @@ $defs:
         description: Minimum number of spans in a Trace
         type: integer
         x-customType: int32
+  spool_config:
+    description: SpoolConfig configures the on-disk spool.
+    type: object
+    properties:
+      checkpoint_size:
+        description: CheckpointSize is the log size in bytes that triggers a compacting checkpoint. Defaults to 64 MiB.
+        type: integer
+        x-customType: int64
+      directory:
+        description: Directory holds the segment files and the log. It must not be shared.
+        type: string
+      max_delivery_retry_duration:
+        description: MaxDeliveryRetryDuration bounds how long a single ready record retries transient downstream delivery errors before it is dropped and committed so poison-pill batches cannot permanently wedge delivery workers. Defaults to 10m.
+        type: string
+        format: duration
+      max_disk_bytes:
+        description: MaxDiskBytes bounds total on-disk segment bytes held by the spool. When exceeded, the oldest ready backlog records are dropped (with an error log) to reclaim space and protect memory/disk; if no ready backlog remains, new requests are rejected with ErrBackpressure. Defaults to 10 GiB.
+        type: integer
+        x-customType: int64
+      max_inflight_bytes:
+        description: MaxInflightBytes bounds the stored bytes of those requests. Defaults to 64 MiB.
+        type: integer
+        x-customType: int64
+      max_inflight_records:
+        description: MaxInflightRecords bounds the requests handed to the next consumer and not yet committed; it bounds redelivery after a process kill. Defaults to 16.
+        type: integer
+      min_deadline_remaining:
+        description: MinDeadlineRemaining refuses requests whose deadline is closer when they are about to be written, as the client may give up before the response arrives and retry. Zero only refuses expired requests.
+        type: string
+        format: duration
+      min_free_disk:
+        description: MinFreeDisk refuses new requests with a retryable error while the directory's file system has less free space in bytes. Zero disables the check.
+        type: integer
+        x-customType: int64
+      read_retries:
+        description: ReadRetries is how many times a stored request that failed to read back is read again, with a growing delay, before its spans are dropped. Zero drops them at the first failure.
+        type: integer
+      segment_size:
+        description: SegmentSize is the size in bytes after which a new segment file is started. Defaults to 64 MiB.
+        type: integer
+        x-customType: int64
+      sync_on_rotate:
+        description: SyncOnRotate fsyncs a segment file when it is sealed.
+        type: boolean
   status_code_cfg:
     description: StatusCodeCfg holds the configurable settings to create a status code filter sampling policy evaluator.
     type: object
@@ -470,6 +514,10 @@ properties:
   sampling_strategy:
     description: SamplingStrategy controls how/when sampling decisions are made. "trace-complete" (default) evaluates accumulated trace data on timer handling. "span-ingest" evaluates each incoming batch on ingest; terminal outcomes finalize immediately, and non-terminal traces are finalized on cleanup.
     type: string
+  spool:
+    description: 'Spool keeps the requests of pending traces on disk instead of their spans in memory. Processors in front of it must pass requests on synchronously: one that buffers, such as batch, acknowledges data before it reaches the spool.'
+    x-pointer: true
+    $ref: spool_config
   tail_storage:
     description: TailStorageID specifies an optional tail storage extension to use for buffering spans. If not set, in-memory tail storage is used. It is behind feature gate `processor.tailsamplingprocessor.tailstorageextension`.
     x-pointer: true

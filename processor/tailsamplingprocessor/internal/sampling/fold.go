@@ -5,6 +5,7 @@ package sampling // import "github.com/open-telemetry/opentelemetry-collector-co
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -127,7 +128,7 @@ func (l *foldLeaf) IsStateful() bool { return l.inner.IsStateful() }
 func Fold(e samplingpolicy.Evaluator, plan *FoldPlan) (samplingpolicy.Evaluator, error) {
 	switch v := e.(type) {
 	case *batchAnd:
-		return nil, fmt.Errorf("batch-aware and policies are not supported by the tail spool")
+		return nil, errors.New("batch-aware and policies are not supported by the tail spool")
 	case *And:
 		for i, sub := range v.subpolicies {
 			folded, err := Fold(samplingpolicy.UnwrapThresholdEvaluator(sub), plan)
@@ -155,7 +156,7 @@ func Fold(e samplingpolicy.Evaluator, plan *FoldPlan) (samplingpolicy.Evaluator,
 		return v, nil
 	case *Composite:
 		if v.recordSubPolicy {
-			return nil, fmt.Errorf("composite sub-policy recording is not supported by the tail spool")
+			return nil, errors.New("composite sub-policy recording is not supported by the tail spool")
 		}
 		for _, sub := range v.subpolicies {
 			folded, err := Fold(sub.evaluator, plan)
@@ -177,11 +178,11 @@ func Fold(e samplingpolicy.Evaluator, plan *FoldPlan) (samplingpolicy.Evaluator,
 		return plan.add(e, nil), nil
 	case *probabilisticSampler:
 		if v.useTraceState {
-			return nil, fmt.Errorf("tracestate-based probabilistic sampling is not supported by the tail spool")
+			return nil, errors.New("tracestate-based probabilistic sampling is not supported by the tail spool")
 		}
 		return e, nil
 	case *budgetLimiter:
-		return nil, fmt.Errorf("tracestate-based budget limiting is not supported by the tail spool")
+		return nil, errors.New("tracestate-based budget limiting is not supported by the tail spool")
 	case *bytesLimiting:
 		plan.sized = true
 		return e, nil

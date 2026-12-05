@@ -395,7 +395,7 @@ func (s *Spool) RegisterAdmitted(ctx context.Context, adm *Admission, raw []byte
 	return s.registerWithRoom(ctx, raw, assocs, arrival, payload)
 }
 
-func (s *Spool) checkRecordLimits(raw []byte, assocs []Assoc) error {
+func (*Spool) checkRecordLimits(raw []byte, assocs []Assoc) error {
 	if uint64(len(raw)) > math.MaxUint32 {
 		return consumererror.NewPermanent(fmt.Errorf("%w: tail spool record too large: %d bytes", ErrRecordTooLarge, len(raw)))
 	}

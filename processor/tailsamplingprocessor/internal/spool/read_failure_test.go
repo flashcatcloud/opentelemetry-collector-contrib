@@ -6,7 +6,6 @@
 package spool
 
 import (
-	"context"
 	"errors"
 	"math/rand/v2"
 	"os"
@@ -54,10 +53,10 @@ func registerKept(t *testing.T, s *Spool, count int) (spans int) {
 		id := pcommon.TraceID{byte(2 * (i + 1))}
 		td, ids := makeRequest(r, []pcommon.TraceID{id}, &next)
 		var u ptrace.ProtoMarshaler
-		raw, err := u.MarshalTraces(td)
-		require.NoError(t, err)
-		rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
-		require.NoError(t, err)
+		raw, marshalErr := u.MarshalTraces(td)
+		require.NoError(t, marshalErr)
+		rec, regErr := s.Register(t.Context(), raw, ids, time.Now(), nil)
+		require.NoError(t, regErr)
 		var p Pending
 		s.Begin(rec)
 		for j := range ids {
@@ -131,10 +130,10 @@ func TestReadRecoveredReleasesUnreadableRecord(t *testing.T) {
 	for range 2 {
 		td, ids := makeRequest(r, []pcommon.TraceID{{4}}, &next)
 		var u ptrace.ProtoMarshaler
-		raw, err := u.MarshalTraces(td)
-		require.NoError(t, err)
-		rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
-		require.NoError(t, err)
+		raw, marshalErr := u.MarshalTraces(td)
+		require.NoError(t, marshalErr)
+		rec, regErr := s.Register(t.Context(), raw, ids, time.Now(), nil)
+		require.NoError(t, regErr)
 		s.Begin(rec)
 		s.Attach(&p, rec, 0)
 		s.End(rec)
@@ -187,7 +186,7 @@ func TestUndecodableRecordIsReleasedAtDelivery(t *testing.T) {
 	s.Start()
 	id := pcommon.TraceID{1}
 	raw, ids := deepRequest(t, id)
-	rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
+	rec, err := s.Register(t.Context(), raw, ids, time.Now(), nil)
 	require.NoError(t, err)
 	var p Pending
 	s.Begin(rec)
@@ -226,8 +225,8 @@ func TestReadRecoveredReleasesUndecodableRecordAtOnce(t *testing.T) {
 		raw []byte
 		ids []Assoc
 	}{{raw, ids}, {okRaw, okIDs}} {
-		rec, err := s.Register(context.Background(), req.raw, req.ids, time.Now(), nil)
-		require.NoError(t, err)
+		rec, regErr := s.Register(t.Context(), req.raw, req.ids, time.Now(), nil)
+		require.NoError(t, regErr)
 		s.Begin(rec)
 		s.Attach(&Pending{}, rec, 0)
 		s.End(rec)
@@ -262,10 +261,10 @@ func TestOpenReleasesRecordsOfDamagedSegments(t *testing.T) {
 	for range 60 {
 		td, ids := makeRequest(r, []pcommon.TraceID{{6}, {8}}, &next)
 		var u ptrace.ProtoMarshaler
-		raw, err := u.MarshalTraces(td)
-		require.NoError(t, err)
-		rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
-		require.NoError(t, err)
+		raw, marshalErr := u.MarshalTraces(td)
+		require.NoError(t, marshalErr)
+		rec, regErr := s.Register(t.Context(), raw, ids, time.Now(), nil)
+		require.NoError(t, regErr)
 		segOf[rec.Seq()] = rec.seg.id
 		s.Begin(rec)
 		for i, a := range ids {

@@ -50,7 +50,7 @@ func (s *barrierSink) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
 		if err != nil {
 			return err
 		}
-		if err = f.Close(); err != nil {
+		if err := f.Close(); err != nil {
 			return err
 		}
 	}
@@ -108,7 +108,7 @@ func registerFaultRecord(t *testing.T, s *Spool, n byte) *Record {
 	span.SetSpanID(pcommon.SpanID{n})
 	raw, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
 	require.NoError(t, err)
-	r, err := s.Register(context.Background(), raw, []Assoc{{ID: id}}, time.Now(), nil)
+	r, err := s.Register(t.Context(), raw, []Assoc{{ID: id}}, time.Now(), nil)
 	require.NoError(t, err)
 	return r
 }
@@ -152,9 +152,9 @@ func TestPersistenceFailure(t *testing.T) {
 					}
 				}
 				dir := t.TempDir()
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistenceFailure$")
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistenceFailure$") //nolint:gosec // test re-executes itself
 				cmd.Env = append(os.Environ(), "TAILSPOOL_FAULT_DIR="+dir, "TAILSPOOL_FAULT="+fault, "TAILSPOOL_WORKERS="+strconv.Itoa(workers))
 				output, err := cmd.CombinedOutput()
 				var exit *exec.ExitError
@@ -349,18 +349,18 @@ func checkFaultRecovery(t *testing.T, dir, fault string, workers int) {
 		require.False(t, registered[26])
 	}
 	if strings.HasPrefix(fault, "checkpoint-") {
-		old, err := os.Stat(filepath.Join(dir, "original"))
-		require.NoError(t, err)
-		live, err := os.Stat(logPath(dir))
-		require.NoError(t, err)
+		old, statErr := os.Stat(filepath.Join(dir, "original"))
+		require.NoError(t, statErr)
+		live, statErr := os.Stat(logPath(dir))
+		require.NoError(t, statErr)
 		require.True(t, os.SameFile(old, live))
 		if fault == "checkpoint-create" || fault == "checkpoint-flush" {
 			require.NoError(t, os.Remove(logPath(dir)+".tmp"))
 		}
 	}
 	for id := range segments {
-		info, err := os.Stat(segmentPath(dir, id))
-		require.NoError(t, err)
+		info, statErr := os.Stat(segmentPath(dir, id))
+		require.NoError(t, statErr)
 		require.True(t, info.Mode().IsRegular())
 	}
 	if fault == "checkpoint-race" {
@@ -383,7 +383,8 @@ func checkFaultRecovery(t *testing.T, dir, fault string, workers int) {
 	for seq := range registered {
 		unsettled[seq] = true
 	}
-	for _, f := range decisions {
+	for i := range decisions {
+		f := &decisions[i]
 		seq := uint64(f.id[0])
 		if f.kind == frameLate {
 			seq = f.seq
@@ -446,7 +447,7 @@ func TestStartupWALBoundary(t *testing.T) {
 				require.NoError(t, os.Remove(path))
 				require.NoError(t, os.Mkdir(path, 0o700))
 			case "snapshot-sync":
-				if _, err := os.Stat("/dev/null"); err != nil {
+				if _, statErr := os.Stat("/dev/null"); statErr != nil {
 					t.Skip("requires /dev/null")
 				}
 				require.NoError(t, os.Symlink("/dev/null", path+".tmp"))

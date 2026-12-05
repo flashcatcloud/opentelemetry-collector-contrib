@@ -8,6 +8,7 @@ package tailsamplingprocessor
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -75,13 +76,9 @@ func (s *spanCounter) snapshot() (map[pcommon.SpanID]int, map[pcommon.SpanID]str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	spans := make(map[pcommon.SpanID]int, len(s.spans))
-	for k, v := range s.spans {
-		spans[k] = v
-	}
+	maps.Copy(spans, s.spans)
 	body := make(map[pcommon.SpanID]string, len(s.body))
-	for k, v := range s.body {
-		body[k] = v
-	}
+	maps.Copy(body, s.body)
 	return spans, body
 }
 
@@ -164,9 +161,9 @@ func waitSpoolTaken(t *testing.T, p processor.Traces) {
 func newDiffProcessor(t *testing.T, cfg Config, next consumer.Traces) (processor.Traces, *testTSPController) {
 	c := newTestTSPController()
 	cfg.Options = append([]Option{withManualTicks(c)}, cfg.Options...)
-	p, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(metadata.Type), next, cfg)
+	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), next, cfg)
 	require.NoError(t, err)
-	require.NoError(t, p.Start(context.Background(), componenttest.NewNopHost()))
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
 	return p, c
 }
 
@@ -250,7 +247,7 @@ func TestSpoolMatchesInMemoryProcessor(t *testing.T) {
 				for seed := range uint64(5) {
 					cfg := base
 					tc.mutate(&cfg)
-					runSpoolDiff(t, cfg, seed, restart, !(restart && tc.pressure))
+					runSpoolDiff(t, cfg, seed, restart, !restart || !tc.pressure)
 				}
 			})
 		}
@@ -325,16 +322,16 @@ func TestSpoolClockConditions(t *testing.T) {
 				if !spooled {
 					cfg.Spool = nil
 				}
-				p, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), cfg)
+				p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), cfg)
 				require.NoError(t, err)
-				err = p.Start(context.Background(), componenttest.NewNopHost())
+				err = p.Start(t.Context(), componenttest.NewNopHost())
 				if spooled && tc.reject {
 					require.ErrorContains(t, err, "decision time")
 					require.ErrorContains(t, err, "outer")
 					continue
 				}
 				require.NoError(t, err)
-				require.NoError(t, p.Shutdown(context.Background()))
+				require.NoError(t, p.Shutdown(t.Context()))
 			}
 		})
 	}
@@ -353,9 +350,11 @@ func (clockExtensionHost) GetExtensions() map[component.ID]component.Component {
 }
 
 func TestSpoolClockConditionFromExtension(t *testing.T) {
-	cfg := Config{DecisionWait: time.Second, NumTraces: 10, SamplingStrategy: samplingStrategyTraceComplete,
+	cfg := Config{
+		DecisionWait: time.Second, NumTraces: 10, SamplingStrategy: samplingStrategyTraceComplete,
 		Spool:      &SpoolConfig{Directory: t.TempDir()},
-		PolicyCfgs: []PolicyCfg{{sharedPolicyCfg: sharedPolicyCfg{Name: "extension-policy", Type: PolicyType(testExtensionID.String())}}}}
+		PolicyCfgs: []PolicyCfg{{sharedPolicyCfg: sharedPolicyCfg{Name: "extension-policy", Type: PolicyType(testExtensionID.String())}}},
+	}
 	p, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), newSpanCounter(), cfg)
 	require.NoError(t, err)
 	err = p.Start(t.Context(), clockExtensionHost{})
@@ -380,7 +379,7 @@ func newAlwaysSampleSpool(t *testing.T, sink *spanCounter, opts ...func(*Config)
 func TestSpoolDeliversDataModifiedUpstream(t *testing.T) {
 	sink := newSpanCounter()
 	p, c := newAlwaysSampleSpool(t, sink)
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 
 	td := ptrace.NewTraces()
 	for i := range 2 {
@@ -395,7 +394,7 @@ func TestSpoolDeliversDataModifiedUpstream(t *testing.T) {
 		return rs.ScopeSpans().At(0).Spans().At(0).SpanID() == pcommon.SpanID{2}
 	})
 
-	require.NoError(t, p.ConsumeTraces(context.Background(), td))
+	require.NoError(t, p.ConsumeTraces(t.Context(), td))
 	waitSpoolTaken(t, p)
 	for range 2 {
 		c.waitForTick()
@@ -411,11 +410,11 @@ func TestSpoolDeliversDataModifiedUpstream(t *testing.T) {
 
 func TestSpoolRejectsExpiredRequest(t *testing.T) {
 	p, _ := newAlwaysSampleSpool(t, newSpanCounter())
-	defer func() { require.NoError(t, p.Shutdown(context.Background())) }()
+	defer func() { require.NoError(t, p.Shutdown(t.Context())) }()
 
 	td := ptrace.NewTraces()
 	td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetTraceID(pcommon.TraceID{1})
-	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
 	require.ErrorIs(t, p.ConsumeTraces(expired, td), context.DeadlineExceeded)
 	require.Zero(t, spoolOf(p).Stats().Registered)
@@ -449,8 +448,8 @@ func runSpoolDiff(t *testing.T, cfg Config, seed uint64, restart, exact bool) {
 		for _, td := range step {
 			cp := ptrace.NewTraces()
 			td.CopyTo(cp)
-			require.NoError(t, official.ConsumeTraces(context.Background(), cp))
-			require.NoError(t, spooled.ConsumeTraces(context.Background(), td))
+			require.NoError(t, official.ConsumeTraces(t.Context(), cp))
+			require.NoError(t, spooled.ConsumeTraces(t.Context(), td))
 		}
 		waitSpoolTaken(t, spooled)
 		oc.waitForTick()
@@ -458,7 +457,7 @@ func runSpoolDiff(t *testing.T, cfg Config, seed uint64, restart, exact bool) {
 		if restart && i == len(steps)/2 {
 			// Pending traces get a full decision_wait after the restart, so
 			// both sides first decide everything pending.
-			require.NoError(t, spooled.Shutdown(context.Background()))
+			require.NoError(t, spooled.Shutdown(t.Context()))
 			spooled, sc = newDiffProcessor(t, spoolCfg, gotSink)
 			for range numBatches + 1 {
 				oc.waitForTick()
@@ -476,8 +475,8 @@ func runSpoolDiff(t *testing.T, cfg Config, seed uint64, restart, exact bool) {
 		st := sp.Stats()
 		return st.ReadyRecords == 0 && st.LiveRecords == 0
 	}, 10*time.Second, 5*time.Millisecond)
-	require.NoError(t, official.Shutdown(context.Background()))
-	require.NoError(t, spooled.Shutdown(context.Background()))
+	require.NoError(t, official.Shutdown(t.Context()))
+	require.NoError(t, spooled.Shutdown(t.Context()))
 
 	want, wantBody := wantSink.snapshot()
 	got, gotBody := gotSink.snapshot()
@@ -811,7 +810,7 @@ func TestSpoolEvictedTraceIDReentryNotDecidedEarlyByStaleBatch(t *testing.T) {
 func TestSpoolRegisterAdmittedFailureDoesNotMutateInputTraces(t *testing.T) {
 	var c testTSPController
 	// Create a trace payload to measure its exact marshaled size.
-	mkTrace := func(tid byte, sid byte, name string) ptrace.Traces {
+	mkTrace := func(tid, sid byte, name string) ptrace.Traces {
 		td := ptrace.NewTraces()
 		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 		sp.SetTraceID(pcommon.TraceID{tid, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
@@ -962,7 +961,7 @@ func TestSpoolRestoringRejectsThenAccepts(t *testing.T) {
 func TestSpoolTelemetryCallbacksAndShutdown(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	defer func() { _ = mp.Shutdown(t.Context()) }()
 
 	set := processortest.NewNopSettings(metadata.Type)
 	set.MeterProvider = mp

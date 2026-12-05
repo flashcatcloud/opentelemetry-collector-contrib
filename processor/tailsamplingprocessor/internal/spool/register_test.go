@@ -38,7 +38,7 @@ func newTestRequest(t *testing.T, r *rand.Rand, next *uint64, traces ...pcommon.
 	return testRequest{raw: raw, assocs: assocs, spans: td.SpanCount()}
 }
 
-func (q testRequest) register(s *Spool, ctx context.Context, payload any) (*Record, error) {
+func (q testRequest) register(ctx context.Context, s *Spool, payload any) (*Record, error) {
 	return s.Register(ctx, q.raw, q.assocs, time.Now(), payload)
 }
 
@@ -52,24 +52,24 @@ func TestRegisterChecksDeadlineWhenWriting(t *testing.T) {
 	req := newTestRequest(t, r, &next, pcommon.TraceID{1})
 
 	// The request expires while it waits for the lock.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	s.mu.Lock()
 	errc := make(chan error, 1)
 	go func() {
-		_, err := req.register(s, ctx, nil)
-		errc <- err
+		_, regErr := req.register(ctx, s, nil)
+		errc <- regErr
 	}()
 	<-ctx.Done()
 	s.mu.Unlock()
 	require.ErrorIs(t, <-errc, context.DeadlineExceeded)
 
-	short, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	short, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 	s.mu.Lock()
 	s.cfg.MinDeadlineRemaining = time.Second
 	s.mu.Unlock()
-	_, err = req.register(s, short, nil)
+	_, err = req.register(short, s, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	st := s.Stats()
@@ -77,7 +77,7 @@ func TestRegisterChecksDeadlineWhenWriting(t *testing.T) {
 	require.Zero(t, st.Registered)
 	require.Zero(t, s.active.size)
 
-	_, err = req.register(s, context.Background(), nil)
+	_, err = req.register(t.Context(), s, nil)
 	require.NoError(t, err)
 	require.NoError(t, s.Stop())
 
@@ -98,17 +98,17 @@ func TestRegisterWaitsForRoom(t *testing.T) {
 	req := newTestRequest(t, r, &next, pcommon.TraceID{1})
 
 	// A record without associations is not queued and takes no room.
-	_, err = s.Register(context.Background(), req.raw, nil, time.Now(), nil)
+	_, err = s.Register(t.Context(), req.raw, nil, time.Now(), nil)
 	require.NoError(t, err)
-	first, err := req.register(s, context.Background(), nil)
+	first, err := req.register(t.Context(), s, nil)
 	require.NoError(t, err)
-	_, err = req.register(s, context.Background(), nil)
+	_, err = req.register(t.Context(), s, nil)
 	require.NoError(t, err)
 
 	// A request that gives up waiting is not written.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err = req.register(s, ctx, nil)
+	_, err = req.register(ctx, s, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.EqualValues(t, 3, s.Stats().Registered)
 	require.EqualValues(t, 1, s.Stats().RejectedExpired)
@@ -116,12 +116,12 @@ func TestRegisterWaitsForRoom(t *testing.T) {
 	// One waits until the processor begins a record.
 	registered := make(chan error, 1)
 	go func() {
-		_, err := req.register(s, context.Background(), nil)
-		registered <- err
+		_, regErr := req.register(t.Context(), s, nil)
+		registered <- regErr
 	}()
 	select {
-	case err := <-registered:
-		require.FailNow(t, "registered while the queue was full", "%v", err)
+	case regErr := <-registered:
+		require.FailNow(t, "registered while the queue was full", "%v", regErr)
 	case <-time.After(50 * time.Millisecond):
 	}
 	s.Begin(first)
@@ -130,8 +130,8 @@ func TestRegisterWaitsForRoom(t *testing.T) {
 
 	// Stopping releases those waiting.
 	go func() {
-		_, err := req.register(s, context.Background(), nil)
-		registered <- err
+		_, regErr := req.register(t.Context(), s, nil)
+		registered <- regErr
 	}()
 	time.Sleep(20 * time.Millisecond)
 	require.NoError(t, s.Stop())
@@ -175,14 +175,14 @@ func TestRegisterWritesOutsideTheLock(t *testing.T) {
 
 	registered := make(chan error, 1)
 	go func() {
-		_, err := a.register(s, context.Background(), nil)
-		registered <- err
+		_, regErr := a.register(t.Context(), s, nil)
+		registered <- regErr
 	}()
 	<-entered
 
 	// Another request is registered while the first is being written, and
 	// seals the segment the first is writing into.
-	rb, err := b.register(s, context.Background(), nil)
+	rb, err := b.register(t.Context(), s, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, rb.Seq())
 	require.NotSame(t, first, rb.seg)
@@ -226,15 +226,15 @@ func TestStopWaitsForWrites(t *testing.T) {
 
 	registered := make(chan error, 1)
 	go func() {
-		_, err := req.register(s, context.Background(), nil)
-		registered <- err
+		_, regErr := req.register(t.Context(), s, nil)
+		registered <- regErr
 	}()
 	<-entered
 	stopped := make(chan error, 1)
 	go func() { stopped <- s.Stop() }()
 	select {
-	case err := <-stopped:
-		require.FailNow(t, "stopped while a request was being written", "%v", err)
+	case stopErr := <-stopped:
+		require.FailNow(t, "stopped while a request was being written", "%v", stopErr)
 	case <-time.After(50 * time.Millisecond):
 	}
 
@@ -267,10 +267,10 @@ func TestRegisterChecksFreeDisk(t *testing.T) {
 	}
 
 	setFreeDisk(math.MaxInt64)
-	_, err = req.register(s, context.Background(), nil)
+	_, err = req.register(t.Context(), s, nil)
 	require.ErrorIs(t, err, ErrBackpressure)
 	setFreeDisk(1)
-	_, err = req.register(s, context.Background(), nil)
+	_, err = req.register(t.Context(), s, nil)
 	require.NoError(t, err)
 	st := s.Stats()
 	require.EqualValues(t, 1, st.Registered)
@@ -287,11 +287,11 @@ func TestUnprocessedQueue(t *testing.T) {
 	s, _, err := Open(cfg, zap.NewNop(), &spanSink{spans: map[pcommon.SpanID]int{}})
 	require.NoError(t, err)
 
-	ra, err := a.register(s, context.Background(), "a")
+	ra, err := a.register(t.Context(), s, "a")
 	require.NoError(t, err)
-	rb, err := b.register(s, context.Background(), "b")
+	rb, err := b.register(t.Context(), s, "b")
 	require.NoError(t, err)
-	_, err = s.Register(context.Background(), a.raw, nil, time.Now(), "empty")
+	_, err = s.Register(t.Context(), a.raw, nil, time.Now(), "empty")
 	require.NoError(t, err)
 	require.Len(t, s.Wake(), 1)
 
@@ -342,8 +342,8 @@ func TestCheckpointKeepsFramesWrittenMeanwhile(t *testing.T) {
 		var next uint64
 		step := func() {
 			req := newTestRequest(t, r, &next, traces...)
-			rec, err := req.register(s, context.Background(), nil)
-			require.NoError(t, err)
+			rec, regErr := req.register(t.Context(), s, nil)
+			require.NoError(t, regErr)
 			m.process(rec, allAssocs(rec))
 			if r.IntN(3) == 0 {
 				m.tick(r)
@@ -386,9 +386,13 @@ func TestLargeSnapshotIsNotRewrittenOnEveryRequest(t *testing.T) {
 	// Undecided records keep the live state above checkpoint_size.
 	for i := range 300 {
 		req := newTestRequest(t, r, &next, pcommon.TraceID{byte(i), 1})
-		_, err := req.register(s, context.Background(), nil)
+		_, err := req.register(t.Context(), s, nil)
 		require.NoError(t, err)
 	}
+	s.background.Wait()
+	// On slower disks, an in-flight background checkpoint can span the rest
+	// of the loop; trigger one more Flush so the accumulated tail compacts.
+	s.Flush()
 	s.background.Wait()
 	s.mu.Lock()
 	snapshot, size := s.lastSnapshot, s.log.size
@@ -421,7 +425,7 @@ func TestAdmissionBeforeAndAfterRotation(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, s.Stop()) })
 	first := registerFaultRecord(t, s, 1)
 	path := segmentPath(cfg.Directory, first.seg.id+1)
-	require.NoError(t, os.Mkdir(path, 0700))
+	require.NoError(t, os.Mkdir(path, 0o700))
 	s.cfg.MinFreeDisk = math.MaxInt64
 	_, err = s.Register(t.Context(), []byte{2}, nil, time.Now(), nil)
 	require.ErrorIs(t, err, ErrBackpressure)

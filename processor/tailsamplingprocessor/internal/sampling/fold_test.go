@@ -26,7 +26,7 @@ type leafCase struct {
 	make func(t *testing.T) samplingpolicy.Evaluator
 }
 
-func int64Ptr(v int64) *int64 { return &v }
+func int64Ptr(v int64) *int64 { return new(v) }
 
 func foldLeafCases() []leafCase {
 	set := componenttest.NewNopTelemetrySettings()

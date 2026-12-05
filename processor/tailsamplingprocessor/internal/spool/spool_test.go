@@ -17,7 +17,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,7 +36,7 @@ type spanSink struct {
 	spans map[pcommon.SpanID]int
 }
 
-func (s *spanSink) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
+func (*spanSink) Capabilities() consumer.Capabilities { return consumer.Capabilities{} }
 
 func (s *spanSink) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
 	s.mu.Lock()
@@ -196,7 +195,7 @@ func TestSpoolCrashRecoveryDeliversKeptSpans(t *testing.T) {
 			var u ptrace.ProtoMarshaler
 			raw, err := u.MarshalTraces(td)
 			require.NoError(t, err)
-			rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
+			rec, err := s.Register(t.Context(), raw, ids, time.Now(), nil)
 			require.NoError(t, err)
 			for _, rs := range td.ResourceSpans().All() {
 				for _, span := range rs.ScopeSpans().At(0).Spans().All() {
@@ -317,7 +316,7 @@ func TestReplayMatchesRuntimeState(t *testing.T) {
 			var u ptrace.ProtoMarshaler
 			raw, err := u.MarshalTraces(td)
 			require.NoError(t, err)
-			rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
+			rec, err := s.Register(t.Context(), raw, ids, time.Now(), nil)
 			require.NoError(t, err)
 			process(rec, allAssocs(rec))
 			if r.IntN(3) == 0 {
@@ -356,9 +355,6 @@ func TestReplayMatchesRuntimeState(t *testing.T) {
 }
 
 func TestOpenLocksDirectory(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no directory lock on windows")
-	}
 	dir := t.TempDir()
 	sink := &spanSink{spans: map[pcommon.SpanID]int{}}
 	s, _, err := Open(testConfig(dir), zap.NewNop(), sink)
@@ -392,7 +388,7 @@ func TestSpoolRemovesSegmentsAfterCommit(t *testing.T) {
 			var u ptrace.ProtoMarshaler
 			raw, err := u.MarshalTraces(td)
 			require.NoError(t, err)
-			rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
+			rec, err := s.Register(t.Context(), raw, ids, time.Now(), nil)
 			require.NoError(t, err)
 			s.Begin(rec)
 			for i, a := range ids {
@@ -423,7 +419,7 @@ func TestSpoolIgnoresTornTail(t *testing.T) {
 	var u ptrace.ProtoMarshaler
 	raw, err := u.MarshalTraces(td)
 	require.NoError(t, err)
-	rec, err := s.Register(context.Background(), raw, ids, time.Now(), nil)
+	rec, err := s.Register(t.Context(), raw, ids, time.Now(), nil)
 	require.NoError(t, err)
 	s.Begin(rec)
 	s.Attach(&Pending{}, rec, 0)
@@ -476,12 +472,12 @@ func TestFrameRoundTrip(t *testing.T) {
 		{kind: frameMemo, id: pcommon.TraceID{5}, keep: true},
 	}
 	for _, f := range frames {
-		got, err := decodeFrame(f.encode(nil))
+		got, err := decodeVersion(f.encode(nil), walVersion)
 		require.NoError(t, err)
 
 		require.Equal(t, f, got)
 	}
-	_, err := decodeFrame([]byte{frameKeep, 1, 2})
+	_, err := decodeVersion([]byte{frameKeep, 1, 2}, walVersion)
 	require.ErrorIs(t, err, errCorrupt)
 }
 
@@ -562,7 +558,7 @@ func TestShrinkPendingRecordsAtSnapshotRename(t *testing.T) {
 	live := logPath(cfg.Directory)
 	old, err := os.ReadFile(live)
 	require.NoError(t, err)
-	require.NoError(t, os.Mkdir(live+".tmp", 0700))
+	require.NoError(t, os.Mkdir(live+".tmp", 0o700))
 	cfg.ActiveLimit = 1
 	_, _, err = Open(cfg, zap.NewNop(), &spanSink{})
 	require.Error(t, err)
@@ -1811,7 +1807,7 @@ func TestFinishReplayDoesNotDeleteSegmentBeforeSnapshotInstall(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, s2.Stop()) })
 	require.Zero(t, s2.Stats().ReleasedUnreadable)
 	_, statErr = os.Stat(segFile)
-	require.True(t, errors.Is(statErr, os.ErrNotExist), "obsolete segment should be removed after snapshot install")
+	require.ErrorIs(t, statErr, os.ErrNotExist, "obsolete segment should be removed after snapshot install")
 }
 
 func TestDecisionWALOrderDoesNotSplitTraceOnTruncation(t *testing.T) {
