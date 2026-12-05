@@ -381,6 +381,11 @@ type Config struct {
 	// and values greater than 1 are not supported with tail_storage.
 	// Defaults to 1 (single event loop, original behavior).
 	NumShards uint32 `mapstructure:"num_shards"`
+	// Spool keeps the requests of pending traces on disk instead of their
+	// spans in memory. Processors in front of it must pass requests on
+	// synchronously: one that buffers, such as batch, acknowledges data
+	// before it reaches the spool.
+	Spool *SpoolConfig `mapstructure:"spool"`
 }
 
 // maxNumShards bounds num_shards to catch configuration mistakes: each shard
@@ -420,5 +425,8 @@ func (cfg *Config) Validate() error {
 		)
 	}
 
+	if cfg.Spool != nil {
+		return cfg.validateSpool()
+	}
 	return nil
 }

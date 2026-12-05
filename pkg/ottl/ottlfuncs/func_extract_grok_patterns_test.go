@@ -5,6 +5,7 @@ package ottlfuncs
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -308,6 +309,66 @@ func Test_ExtractGrokPatternsFactory(t *testing.T) {
 		_, err := createExtractGrokPatternsFunction[any](ottl.FunctionContext{}, "invalid args")
 		assert.ErrorContains(t, err, "ExtractGrokPatternsFactory args must be of type *extractGrokPatternsArguments[K]")
 	})
+}
+
+func TestExtractGrokPatternsDynamicConcurrent(t *testing.T) {
+	type input struct {
+		target  string
+		pattern string
+	}
+	target := &ottl.StandardStringGetter[input]{
+		Getter: func(_ context.Context, tCtx input) (any, error) {
+			return tCtx.target, nil
+		},
+	}
+	pattern := &ottl.StandardStringGetter[input]{
+		Getter: func(_ context.Context, tCtx input) (any, error) {
+			return tCtx.pattern, nil
+		},
+	}
+
+	exprFunc, err := extractGrokPatterns[input](
+		target,
+		pattern,
+		ottl.NewTestingOptional(false),
+		ottl.NewTestingOptional[[]string](nil),
+	)
+	require.NoError(t, err)
+
+	cases := []struct {
+		in  input
+		key string
+		val string
+	}{
+		{in: input{target: "user=alice", pattern: `^user=(?P<name>\w+)$`}, key: "name", val: "alice"},
+		{in: input{target: "code=404", pattern: `^code=(?P<status>\d+)$`}, key: "status", val: "404"},
+		{in: input{target: "ip=127.0.0.1", pattern: `^ip=(?P<addr>[0-9.]+)$`}, key: "addr", val: "127.0.0.1"},
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				tc := cases[(id+i)%len(cases)]
+				res, callErr := exprFunc(t.Context(), tc.in)
+				if !assert.NoError(t, callErr) {
+					return
+				}
+				m, ok := res.(pcommon.Map)
+				if !assert.True(t, ok) {
+					return
+				}
+				v, exists := m.Get(tc.key)
+				if !assert.True(t, exists) {
+					return
+				}
+				assert.Equal(t, tc.val, v.Str())
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func BenchmarkExtractGrokPatterns(b *testing.B) {

@@ -3,11 +3,13 @@
 package metadata
 
 import (
+	"context"
 	"errors"
 	"sync"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/embedded"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -40,6 +42,15 @@ type TelemetryBuilder struct {
 	ProcessorTailSamplingSamplingTraceDroppedTooEarly        metric.Int64Counter
 	ProcessorTailSamplingSamplingTraceRemovalAge             metric.Int64Histogram
 	ProcessorTailSamplingSamplingTracesOnMemory              metric.Int64Gauge
+	ProcessorTailSamplingSpoolDeliveryFailures               metric.Int64ObservableCounter
+	ProcessorTailSamplingSpoolDiskBytes                      metric.Int64ObservableGauge
+	ProcessorTailSamplingSpoolDroppedBacklog                 metric.Int64ObservableCounter
+	ProcessorTailSamplingSpoolLiveRecords                    metric.Int64ObservableGauge
+	ProcessorTailSamplingSpoolReadyRecords                   metric.Int64ObservableGauge
+	ProcessorTailSamplingSpoolRejectedBackpressure           metric.Int64ObservableCounter
+	ProcessorTailSamplingSpoolReleasedUnreadable             metric.Int64ObservableCounter
+	ProcessorTailSamplingSpoolRestoreDuration                metric.Int64Gauge
+	ProcessorTailSamplingSpoolUnprocessedRecords             metric.Int64ObservableGauge
 	ProcessorTailSamplingTracesDroppedTooLarge               metric.Int64Counter
 }
 
@@ -52,6 +63,136 @@ type telemetryBuilderOptionFunc func(mb *TelemetryBuilder)
 
 func (tbof telemetryBuilderOptionFunc) apply(mb *TelemetryBuilder) {
 	tbof(mb)
+}
+
+// RegisterProcessorTailSamplingSpoolDeliveryFailuresCallback sets callback for observable ProcessorTailSamplingSpoolDeliveryFailures metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolDeliveryFailuresCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolDeliveryFailures, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolDeliveryFailures)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolDiskBytesCallback sets callback for observable ProcessorTailSamplingSpoolDiskBytes metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolDiskBytesCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolDiskBytes, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolDiskBytes)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolDroppedBacklogCallback sets callback for observable ProcessorTailSamplingSpoolDroppedBacklog metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolDroppedBacklogCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolDroppedBacklog, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolDroppedBacklog)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolLiveRecordsCallback sets callback for observable ProcessorTailSamplingSpoolLiveRecords metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolLiveRecordsCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolLiveRecords, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolLiveRecords)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolReadyRecordsCallback sets callback for observable ProcessorTailSamplingSpoolReadyRecords metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolReadyRecordsCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolReadyRecords, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolReadyRecords)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolRejectedBackpressureCallback sets callback for observable ProcessorTailSamplingSpoolRejectedBackpressure metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolRejectedBackpressureCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolRejectedBackpressure, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolRejectedBackpressure)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolReleasedUnreadableCallback sets callback for observable ProcessorTailSamplingSpoolReleasedUnreadable metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolReleasedUnreadableCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolReleasedUnreadable, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolReleasedUnreadable)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+// RegisterProcessorTailSamplingSpoolUnprocessedRecordsCallback sets callback for observable ProcessorTailSamplingSpoolUnprocessedRecords metric.
+func (builder *TelemetryBuilder) RegisterProcessorTailSamplingSpoolUnprocessedRecordsCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.ProcessorTailSamplingSpoolUnprocessedRecords, obs: o})
+		return nil
+	}, builder.ProcessorTailSamplingSpoolUnprocessedRecords)
+	if err != nil {
+		return err
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
+}
+
+type observerInt64 struct {
+	embedded.Int64Observer
+	inst metric.Int64Observable
+	obs  metric.Observer
+}
+
+func (oi *observerInt64) Observe(value int64, opts ...metric.ObserveOption) {
+	oi.obs.ObserveInt64(oi.inst, value, opts...)
 }
 
 // Shutdown unregister all registered callbacks for async instruments.
@@ -161,6 +302,60 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		"otelcol_processor_tail_sampling_sampling_traces_on_memory",
 		metric.WithDescription("Tracks the number of traces current on memory [Development]"),
 		metric.WithUnit("{traces}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolDeliveryFailures, err = builder.meter.Int64ObservableCounter(
+		"otelcol_processor_tail_sampling_spool_delivery_failures",
+		metric.WithDescription("Cumulative number of downstream delivery attempts that failed in the tail spool [Development]"),
+		metric.WithUnit("{failures}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolDiskBytes, err = builder.meter.Int64ObservableGauge(
+		"otelcol_processor_tail_sampling_spool_disk_bytes",
+		metric.WithDescription("Current total on-disk segment bytes held by the tail spool [Development]"),
+		metric.WithUnit("By"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolDroppedBacklog, err = builder.meter.Int64ObservableCounter(
+		"otelcol_processor_tail_sampling_spool_dropped_backlog",
+		metric.WithDescription("Cumulative number of ready backlog records dropped to stay within max_disk_bytes [Development]"),
+		metric.WithUnit("{records}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolLiveRecords, err = builder.meter.Int64ObservableGauge(
+		"otelcol_processor_tail_sampling_spool_live_records",
+		metric.WithDescription("Current number of live records tracked by the tail spool [Development]"),
+		metric.WithUnit("{records}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolReadyRecords, err = builder.meter.Int64ObservableGauge(
+		"otelcol_processor_tail_sampling_spool_ready_records",
+		metric.WithDescription("Current number of kept records queued for downstream delivery in the tail spool [Development]"),
+		metric.WithUnit("{records}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolRejectedBackpressure, err = builder.meter.Int64ObservableCounter(
+		"otelcol_processor_tail_sampling_spool_rejected_backpressure",
+		metric.WithDescription("Cumulative number of incoming requests rejected due to tail spool backpressure limits [Development]"),
+		metric.WithUnit("{requests}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolReleasedUnreadable, err = builder.meter.Int64ObservableCounter(
+		"otelcol_processor_tail_sampling_spool_released_unreadable",
+		metric.WithDescription("Cumulative number of stored tail spool records released because they could not be read or decoded [Development]"),
+		metric.WithUnit("{records}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolRestoreDuration, err = builder.meter.Int64Gauge(
+		"otelcol_processor_tail_sampling_spool_restore_duration",
+		metric.WithDescription("Duration (in milliseconds) of tail spool state restoration on startup [Development]"),
+		metric.WithUnit("ms"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTailSamplingSpoolUnprocessedRecords, err = builder.meter.Int64ObservableGauge(
+		"otelcol_processor_tail_sampling_spool_unprocessed_records",
+		metric.WithDescription("Current number of registered records waiting to be processed by the tail sampling loop [Development]"),
+		metric.WithUnit("{records}"),
 	)
 	errs = errors.Join(errs, err)
 	builder.ProcessorTailSamplingTracesDroppedTooLarge, err = builder.meter.Int64Counter(

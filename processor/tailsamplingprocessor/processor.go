@@ -4,6 +4,7 @@
 package tailsamplingprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor"
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
@@ -30,6 +31,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/idbatcher"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/sampling"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/spool"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/tailstorageextension"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/internal/telemetry"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/pkg/samplingpolicy"
@@ -61,6 +63,9 @@ type TraceData struct {
 	decisionTime  time.Time
 	deleteElement *list.Element
 	batchID       uint64
+	// spooled holds the associations of the spool's requests with the
+	// trace while it is undecided.
+	spooled spool.Pending
 }
 
 // DecisionHook is called when a sampling decision is made for a trace. When
@@ -110,6 +115,16 @@ type tailSamplingSpanProcessor struct {
 	// tickChan triggers ticks and responds on the provided channel when the tick is complete.
 	// this is used in tests to produce deterministic ticks.
 	tickChan chan chan struct{}
+
+	// spool, when configured, holds the requests of pending traces and
+	// foldPlan the state kept per trace in their place.
+	spool     *spool.Spool
+	foldPlan  *sampling.FoldPlan
+	recovered *spool.Recovered
+	restoring atomic.Bool
+	// fixedOrder splits requests and decides traces in a fixed order, so the
+	// decision caches evolve the same way when a spool replays requests.
+	fixedOrder bool
 }
 
 func newTracesProcessor(ctx context.Context, set processor.Settings, nextConsumer consumer.Traces, cfg Config) (processor.Traces, error) {
@@ -126,16 +141,20 @@ func newTracesProcessor(ctx context.Context, set processor.Settings, nextConsume
 func newShardProcessor(ctx context.Context, set processor.Settings, nextConsumer consumer.Traces, cfg Config, shared shardShared) (*tailSamplingSpanProcessor, error) {
 	var err error
 	nopCache := cache.NewNopDecisionCache()
+	newCache := cache.NewLRUDecisionCache
+	if cfg.Spool != nil {
+		newCache = cache.NewSpoolLRUDecisionCache
+	}
 	sampledDecisions := nopCache
 	nonSampledDecisions := nopCache
 	if cfg.DecisionCache.SampledCacheSize > 0 {
-		sampledDecisions, err = cache.NewLRUDecisionCache(cfg.DecisionCache.SampledCacheSize)
+		sampledDecisions, err = newCache(cfg.DecisionCache.SampledCacheSize)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if cfg.DecisionCache.NonSampledCacheSize > 0 {
-		nonSampledDecisions, err = cache.NewLRUDecisionCache(cfg.DecisionCache.NonSampledCacheSize)
+		nonSampledDecisions, err = newCache(cfg.DecisionCache.NonSampledCacheSize)
 		if err != nil {
 			return nil, err
 		}
@@ -163,6 +182,7 @@ func newShardProcessor(ctx context.Context, set processor.Settings, nextConsumer
 		// queue up new policies without blocking on the ticker.
 		newPolicyChan:    make(chan newPolicyCmd, 1),
 		newTraceSizeChan: make(chan uint64, 1),
+		fixedOrder:       cfg.Spool != nil,
 	}
 
 	for _, opt := range cfg.Options {
@@ -209,11 +229,20 @@ func (tsp *tailSamplingSpanProcessor) Start(_ context.Context, host component.Ho
 		// this will start a goroutine in the background, so we run it only if everything went
 		// well in creating the policies, and only when the processor starts.
 		numDecisionBatches := math.Max(1, tsp.cfg.DecisionWait.Seconds())
-		idBatcher, err := idbatcher.New(uint64(numDecisionBatches), tsp.cfg.ExpectedNewTracesPerSec)
-		if err != nil {
-			return err
+		idBatcher, batchErr := idbatcher.New(uint64(numDecisionBatches), tsp.cfg.ExpectedNewTracesPerSec)
+		if batchErr != nil {
+			return batchErr
 		}
 		tsp.decisionBatcher = idBatcher
+	}
+
+	if tsp.cfg.Spool != nil {
+		if tsp.recovered, err = tsp.startSpool(); err != nil {
+			return err
+		}
+		if len(tsp.recovered.Refeed) > 0 || len(tsp.recovered.Memo) > 0 {
+			tsp.restoring.Store(true)
+		}
 	}
 
 	tsp.doneChan = make(chan struct{})
@@ -290,6 +319,13 @@ type traceBatch struct {
 	hasRoot   bool
 	rss       ptrace.ResourceSpans
 	spanCount int64
+	// rec and idx locate the trace's association in the spooled request.
+	rec *spool.Record
+	idx int
+	// frag holds rss as the only ResourceSpans of a Traces, which the
+	// spool folds with pre.
+	frag ptrace.Traces
+	pre  sampling.Prepared
 }
 
 type newPolicyCmd struct {
@@ -521,20 +557,63 @@ func (tsp *tailSamplingSpanProcessor) loop() {
 	ticker := time.NewTicker(tsp.tickerFrequency)
 	defer ticker.Stop()
 	defer close(tsp.doneChan)
+	if tsp.recovered != nil {
+		ok := tsp.restoreSpool(tsp.recovered, ticker.C)
+		tsp.recovered = nil
+		if !ok {
+			if tsp.decisionBatcher != nil {
+				tsp.decisionBatcher.Stop()
+			}
+			return
+		}
+	}
 	for tsp.iter(ticker.C, tsp.workChan) {
 	}
 }
 
 func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <-chan []traceBatch) bool {
+	// Spooled requests are registered without going through workChan, which
+	// only signals the shutdown.
+	var spoolWake <-chan struct{}
+	var spoolStop <-chan struct{}
+	if tsp.spool != nil {
+		spoolStop = tsp.spool.StopDone()
+		select {
+		case <-spoolStop:
+			tsp.decisionBatcher.Stop()
+			return false
+		default:
+		}
+	}
+	if tsp.spool != nil && workChan != nil {
+		// Prioritize shutdown over spoolWake/tickChan to avoid racing with a closed workChan.
+		select {
+		case _, ok := <-workChan:
+			if !ok {
+				tsp.decisionBatcher.Stop()
+				return false
+			}
+		default:
+		}
+		spoolWake = tsp.spool.Wake()
+	}
 	select {
 	case <-tsp.ctx.Done():
 		// If the context is done then we can't send anything anymore so just exit.
+		return false
+	case <-spoolStop:
+		tsp.decisionBatcher.Stop()
 		return false
 	case batch, ok := <-workChan:
 		// No more traces to process as we are shutting down. Clear the queue and make decisions for all batches based on the current data.
 		if !ok {
 			// Stop the batcher so that we can read all batches without creating new ones.
 			tsp.decisionBatcher.Stop()
+
+			// Spooled traces stay pending on disk for the next start.
+			if tsp.spool != nil {
+				return false
+			}
 
 			// Do the best decision we can for any traces we have already ingested unless a user wants to drop them.
 			if !tsp.cfg.DropPendingTracesOnShutdown {
@@ -572,11 +651,16 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 
 			_, ok = tsp.idToTrace[trace.id]
 			if !ok && uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
-				tsp.waitForSpace(tickChan)
+				if !tsp.waitForSpace(tickChan) {
+					return false
+				}
 			}
 
 			tsp.processTrace(trace.id, trace.rss, trace.spanCount, trace.hasRoot)
 		}
+	case <-spoolWake:
+		// Runtime configuration updates are refused with a spool.
+		tsp.processNextSpooled(tickChan)
 	case cmd := <-tsp.newPolicyChan:
 		tsp.policies = cmd.policies
 		tsp.logger.Debug("New policies loaded", zap.Int("policies.len", len(tsp.policies)))
@@ -627,28 +711,42 @@ func (tsp *tailSamplingSpanProcessor) processCachedTrace(traceID pcommon.TraceID
 
 // waitForSpace blocks until space is available. Depending on configuration,
 // this might immediately drop data or wait until the sampler tick frees space.
-func (tsp *tailSamplingSpanProcessor) waitForSpace(tickChan <-chan time.Time) {
+// It returns false if interrupted by shutdown before space became available.
+func (tsp *tailSamplingSpanProcessor) waitForSpace(tickChan <-chan time.Time) bool {
 	if tsp.blockOnOverflow {
 		// Ticks are not guaranteed to drop data, since they may process an
 		// empty batch. We loop until we have space for a new trace.
 		for uint64(len(tsp.idToTrace)) >= tsp.cfg.NumTraces {
 			// Recursively iter with a nil workChan to wait for space.
-			tsp.iter(tickChan, nil)
+			if !tsp.iter(tickChan, nil) {
+				return false
+			}
 		}
-		return
+		return true
 	}
 
 	front := tsp.deleteTraceQueue.Front()
 	if front == nil {
 		// This should be impossible.
 		tsp.logger.Error("deleteTraceQueue is empty, but we're waiting for space. This is a bug!")
-		return
+		return true
 	}
-	if !tsp.dropTrace(front.Value.(pcommon.TraceID), time.Now()) {
+	id := front.Value.(pcommon.TraceID)
+	if td, ok := tsp.idToTrace[id]; ok {
+		if tsp.spool != nil {
+			tsp.spool.Evict(&td.spooled, id)
+		}
+		if td.FinalDecision == samplingpolicy.Unspecified {
+			tsp.decisionBatcher.RemoveFromBatch(id, td.batchID)
+			tsp.telemetry.ProcessorTailSamplingSamplingTraceDroppedTooEarly.Add(tsp.ctx, 1)
+		}
+	}
+	if !tsp.dropTrace(id, time.Now()) {
 		// Somehow the trace was already removed from idToTrace, but not the
 		// queue. Drop the element to avoid an infinite loop.
 		tsp.deleteTraceQueue.Remove(front)
 	}
+	return true
 }
 
 // evaluateDropPolicies evaluates the drop-policy prefix of tsp.policies
@@ -728,7 +826,14 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 	// instead: finalize any still-pending trace as implicit not sampled
 	// without policy evaluation, so no candidate is collected for it.
 	candidates := make([]tickCandidate, 0, batchLen)
+	ids := make([]pcommon.TraceID, 0, batchLen)
 	for id := range batch {
+		ids = append(ids, id)
+	}
+	if tsp.fixedOrder {
+		slices.SortFunc(ids, func(a, b pcommon.TraceID) int { return bytes.Compare(a[:], b[:]) })
+	}
+	for _, id := range ids {
 		trace, ok := tsp.idToTrace[id]
 		if !ok {
 			metrics.idNotFoundOnMapCount++
@@ -755,6 +860,20 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 			// already performed by releaseNotSampledTrace when a cache is
 			// configured is harmless.
 			tsp.dropTrace(id, trace.decisionTime)
+			continue
+		}
+
+		if tsp.spool != nil {
+			candidates = append(candidates, tickCandidate{
+				id:    id,
+				trace: trace,
+				data: &samplingpolicy.TraceData{
+					SpanCount:       trace.SpanCount,
+					SizeBytes:       trace.SizeBytes,
+					ReceivedBatches: ptrace.NewTraces(),
+					Folded:          trace.Folded,
+				},
+			})
 			continue
 		}
 
@@ -806,6 +925,9 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		c.trace.ReceivedBatches = c.data.ReceivedBatches
 		c.trace.FinalDecision = samplingpolicy.Dropped
 		c.trace.PolicyName = p.name
+		if tsp.spool != nil {
+			c.trace.Folded = nil
+		}
 		tsp.releaseNotSampledTrace(c.id, c.trace)
 		c.trace.ReceivedBatches = ptrace.NewTraces()
 	}
@@ -824,6 +946,9 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		c.trace.FinalDecision = decision
 		c.trace.FinalThreshold = threshold
 		c.trace.PolicyName = policyName
+		if tsp.spool != nil {
+			c.trace.Folded = nil
+		}
 
 		if decision == samplingpolicy.Sampled {
 			tsp.releaseSampledTrace(ctx, c.id, c.trace)
@@ -833,6 +958,9 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 
 		// Sampled or not, remove the batches
 		c.trace.ReceivedBatches = ptrace.NewTraces()
+	}
+	if tsp.spool != nil {
+		tsp.spool.Flush()
 	}
 
 	tsp.telemetry.ProcessorTailSamplingSamplingDecisionTimerLatency.Record(tsp.ctx, time.Since(startTime).Milliseconds())
@@ -1022,8 +1150,17 @@ func (tsp *tailSamplingSpanProcessor) makeDecisionOnSpanIngest(id pcommon.TraceI
 // scopes, and their schema URLs are copied, since several traces may share them.
 //
 // We walk scopes in order and never go back, so lastScope is enough to open
-// dest scopes in first-seen order.
-func splitResourceSpansByTrace(rss ptrace.ResourceSpans) []traceBatch {
+// dest scopes in first-seen order. Traces come in first-seen order if
+// ordered is set, and in map order otherwise.
+func splitResourceSpansByTrace(rss ptrace.ResourceSpans, ordered bool) []traceBatch {
+	return splitResourceSpansByTraceMode(rss, ordered, false)
+}
+
+func splitResourceSpansByTraceCopy(rss ptrace.ResourceSpans, ordered bool) []traceBatch {
+	return splitResourceSpansByTraceMode(rss, ordered, true)
+}
+
+func splitResourceSpansByTraceMode(rss ptrace.ResourceSpans, ordered, copySpans bool) []traceBatch {
 	srcScopes := rss.ScopeSpans()
 	type builder struct {
 		rs        ptrace.ResourceSpans
@@ -1033,6 +1170,7 @@ func splitResourceSpansByTrace(rss ptrace.ResourceSpans) []traceBatch {
 		hasRoot   bool
 	}
 	builders := make(map[pcommon.TraceID]*builder)
+	var order []pcommon.TraceID
 
 	for j := 0; j < srcScopes.Len(); j++ {
 		srcScope := srcScopes.At(j)
@@ -1047,6 +1185,9 @@ func splitResourceSpansByTrace(rss ptrace.ResourceSpans) []traceBatch {
 				rs.SetSchemaUrl(rss.SchemaUrl())
 				b = &builder{rs: rs, lastScope: -1}
 				builders[id] = b
+				if ordered {
+					order = append(order, id)
+				}
 			}
 			if b.lastScope != j {
 				dest := b.rs.ScopeSpans().AppendEmpty()
@@ -1056,7 +1197,11 @@ func splitResourceSpansByTrace(rss ptrace.ResourceSpans) []traceBatch {
 				b.lastScope = j
 			}
 			destSpan := b.destScope.Spans().AppendEmpty()
-			span.MoveTo(destSpan)
+			if copySpans {
+				span.CopyTo(destSpan)
+			} else {
+				span.MoveTo(destSpan)
+			}
 			b.count++
 			if destSpan.ParentSpanID().IsEmpty() {
 				b.hasRoot = true
@@ -1065,7 +1210,19 @@ func splitResourceSpansByTrace(rss ptrace.ResourceSpans) []traceBatch {
 	}
 
 	batches := make([]traceBatch, 0, len(builders))
-	for id, b := range builders {
+	if !ordered {
+		for id, b := range builders {
+			batches = append(batches, traceBatch{
+				id:        id,
+				hasRoot:   b.hasRoot,
+				rss:       b.rs,
+				spanCount: b.count,
+			})
+		}
+		return batches
+	}
+	for _, id := range order {
+		b := builders[id]
 		batches = append(batches, traceBatch{
 			id:        id,
 			hasRoot:   b.hasRoot,
@@ -1242,10 +1399,17 @@ func tailStorageExtension(host component.Host, storageID component.ID) (tailstor
 
 // Shutdown is invoked during service shutdown.
 func (tsp *tailSamplingSpanProcessor) Shutdown(context.Context) error {
+	if tsp.spool != nil {
+		tsp.spool.BeginStop()
+	}
 	// All receivers will be shutdown before processors so no sends will be done anymore.
 	close(tsp.workChan)
 	if tsp.doneChan != nil {
 		<-tsp.doneChan
+	}
+	if tsp.spool != nil {
+		tsp.telemetry.Shutdown()
+		return tsp.spool.Stop()
 	}
 	return nil
 }
@@ -1289,14 +1453,11 @@ func (tsp *tailSamplingSpanProcessor) forwardSpans(ctx context.Context, td ptrac
 // additionally adds the trace ID to the cache of sampled trace IDs. If the
 // trace ID is cached, it deletes the spans from the internal map.
 func (tsp *tailSamplingSpanProcessor) releaseSampledTrace(ctx context.Context, id pcommon.TraceID, td *TraceData) {
-	for _, hook := range tsp.sampledHooks {
-		hook(ctx, id, td)
+	tsp.publishDecision(ctx, id, td, true)
+	// The spool delivers kept spans from the stored requests.
+	if tsp.spool == nil {
+		tsp.forwardSpans(ctx, td.ReceivedBatches)
 	}
-	tsp.sampledIDCache.Put(id, cache.DecisionMetadata{
-		PolicyName: td.PolicyName,
-		Threshold:  td.FinalThreshold,
-	})
-	tsp.forwardSpans(ctx, td.ReceivedBatches)
 	_, ok := tsp.sampledIDCache.Get(id)
 	if ok {
 		tsp.dropTrace(id, time.Now())
@@ -1306,13 +1467,46 @@ func (tsp *tailSamplingSpanProcessor) releaseSampledTrace(ctx context.Context, i
 // releaseNotSampledTrace adds the trace ID to the cache of not sampled trace
 // IDs. If the trace ID is cached, it deletes the spans from the internal map.
 func (tsp *tailSamplingSpanProcessor) releaseNotSampledTrace(id pcommon.TraceID, td *TraceData) {
-	for _, hook := range tsp.nonSampledHooks {
-		hook(context.Background(), id, td)
-	}
-	tsp.nonSampledIDCache.Put(id, cache.DecisionMetadata{PolicyName: td.PolicyName})
+	tsp.publishDecision(context.Background(), id, td, false)
 	_, ok := tsp.nonSampledIDCache.Get(id)
 	if ok {
 		tsp.dropTrace(id, time.Now())
+	}
+}
+
+// Settle spool associations before invoking user hooks. The built-in spool
+// cache reports the actual displacement for the same WAL frame. Hooks may
+// amend metadata; ordinary and injected Get/Put caches receive it afterwards.
+func (tsp *tailSamplingSpanProcessor) publishDecision(ctx context.Context, id pcommon.TraceID, td *TraceData, keep bool) {
+	c, hooks := tsp.nonSampledIDCache, tsp.nonSampledHooks
+	if keep {
+		c, hooks = tsp.sampledIDCache, tsp.sampledHooks
+	}
+	metadata := func() cache.DecisionMetadata {
+		m := cache.DecisionMetadata{PolicyName: td.PolicyName}
+		if keep {
+			m.Threshold = td.FinalThreshold
+		}
+		return m
+	}
+	var published bool
+	var original cache.DecisionMetadata
+	if tsp.spool != nil {
+		var displaced *pcommon.TraceID
+		if tracked, ok := c.(interface {
+			PutWithEviction(pcommon.TraceID, cache.DecisionMetadata) *pcommon.TraceID
+		}); ok {
+			original = metadata()
+			displaced = tracked.PutWithEviction(id, original)
+			published = true
+		}
+		tsp.spool.DecideWithEviction(&td.spooled, id, keep, displaced)
+	}
+	for _, hook := range hooks {
+		hook(ctx, id, td)
+	}
+	if m := metadata(); !published || m != original {
+		c.Put(id, m)
 	}
 }
 
