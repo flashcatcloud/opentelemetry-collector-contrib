@@ -168,3 +168,16 @@ func TestSpoolTickWhileWaitingForSpace(t *testing.T) {
 		return len(spans) == 3
 	}, 10*time.Second, time.Millisecond)
 }
+
+func TestValidateSpoolRejectsZeroNumTraces(t *testing.T) {
+	cfg := Config{
+		SamplingStrategy: samplingStrategyTraceComplete,
+		NumTraces:        0,
+		BlockOnOverflow:  false,
+		Spool: &SpoolConfig{
+			Directory: t.TempDir(),
+		},
+	}
+	err := cfg.validateSpool()
+	require.ErrorContains(t, err, "num_traces")
+}

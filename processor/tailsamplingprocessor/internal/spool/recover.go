@@ -367,20 +367,16 @@ func (rp *replay) apply(f frame) error {
 		rp.sweep(f.seq)
 		s.memo.replace(f.id, f.kind == frameKeep, f.enter, f.displaced)
 		rp.settle(f.id, f.kind == frameKeep)
-		// Also settle already-attached associations of f.id in the in-progress
-		// record beyond watermark so a decision is atomic even if WAL is
-		// truncated before the trailing frameLate frames.
-		if r := rp.record(s.wm + 1); r != nil && r.attachedThrough > 0 {
-			for i := 0; i < r.attachedThrough && i < len(r.assocs); i++ {
-				if r.assocs[i].ID == f.id && r.state[i] == unsettled {
-					s.settleLocked(r, i, f.kind == frameKeep)
-				}
-			}
+		if err := rp.settleBeyond(f.beyond, f.kind == frameKeep); err != nil {
+			return err
 		}
 	case frameEvict:
 		rp.sweep(f.seq)
 		s.memo.remove(f.id)
 		rp.settle(f.id, false)
+		if err := rp.settleBeyond(f.beyond, false); err != nil {
+			return err
+		}
 	case frameLate:
 		r := rp.record(f.seq)
 		if r == nil {
@@ -434,16 +430,11 @@ func (rp *replay) sweep(wm uint64) {
 		if r == nil || r.done {
 			continue
 		}
-		for i, a := range r.assocs {
+		for i := range r.assocs {
 			if r.state[i] != unsettled {
 				continue
 			}
-			p, ok := rp.pending[a.ID]
-			if !ok {
-				p = &Pending{}
-				rp.pending[a.ID] = p
-			}
-			s.attachLocked(p, r, i)
+			rp.attachOne(r, i)
 		}
 	}
 	if rp.swept >= 4096 && rp.swept*2 >= len(rp.order) {
@@ -451,6 +442,30 @@ func (rp *replay) sweep(wm uint64) {
 		rp.order = rp.order[:n]
 		rp.swept = 0
 	}
+}
+
+func (rp *replay) settleBeyond(beyond []Position, keep bool) error {
+	for _, pos := range beyond {
+		r := rp.record(pos.Seq)
+		if r == nil {
+			continue
+		}
+		if uint64(pos.Index) >= uint64(len(r.assocs)) {
+			return fmt.Errorf("%w: association %d not in record %d", errCorrupt, pos.Index, pos.Seq)
+		}
+		rp.s.settleLocked(r, int(pos.Index), keep)
+	}
+	return nil
+}
+
+func (rp *replay) attachOne(r *Record, i int) {
+	id := r.assocs[i].ID
+	p, ok := rp.pending[id]
+	if !ok {
+		p = &Pending{}
+		rp.pending[id] = p
+	}
+	rp.s.attachLocked(p, r, i)
 }
 
 func (r *Record) processedPrefix(processed uint64) int {

@@ -131,6 +131,10 @@ type Record struct {
 	keeps           int
 	done            bool
 	readFailures    int
+	// delivery preserves retry deadline and partial-failure span keys across
+	// transient read retries for a ready record owned by a single delivery
+	// worker; nil in steady state and cleared on release.
+	delivery *deliveryRetryState
 	// payload is what the processor passed to Register, kept until the
 	// record is processed.
 	payload any
@@ -879,14 +883,11 @@ func (s *Spool) DecideWithEviction(p *Pending, id pcommon.TraceID, keep bool, di
 			displaced = &victim
 		}
 	}
-	// Append the trace-wide decision frame before any per-association frameLate
-	// for the current record so a WAL truncation between frames can never leave
-	// earlier records pending while dropping a later record of the same trace.
-	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id, enter: enter, displaced: displaced})
-	if s.fatalErr != nil {
-		return
-	}
-	s.logBeyondWatermarkLocked(p, keep)
+	// Embed any beyond-watermark associations of p directly in the single
+	// CRC-protected decision frame so replay settles both <= wm and > wm
+	// associations atomically even if the WAL is truncated after any frame.
+	beyond := s.beyondWatermarkLocked(p)
+	s.appendLocked(&frame{kind: kind, seq: s.wm, id: id, enter: enter, displaced: displaced, beyond: beyond})
 	if s.fatalErr != nil {
 		return
 	}
@@ -903,11 +904,10 @@ func (s *Spool) Evict(p *Pending, id pcommon.TraceID) {
 	if s.fatalErr != nil {
 		return
 	}
-	s.logBeyondWatermarkLocked(p, false)
-	if s.fatalErr != nil {
-		return
-	}
-	s.appendLocked(&frame{kind: frameEvict, seq: s.wm, id: id})
+	// Embed any beyond-watermark associations of p directly in the single
+	// CRC-protected eviction frame so eviction is atomic across WAL truncation.
+	beyond := s.beyondWatermarkLocked(p)
+	s.appendLocked(&frame{kind: frameEvict, seq: s.wm, id: id, beyond: beyond})
 	if s.fatalErr != nil {
 		return
 	}
@@ -916,14 +916,16 @@ func (s *Spool) Evict(p *Pending, id pcommon.TraceID) {
 	s.settlePendingLocked(p, false)
 }
 
-// logBeyondWatermarkLocked logs the settlement of associations attached in
-// the record being processed, which replay does not attach by watermark.
-func (s *Spool) logBeyondWatermarkLocked(p *Pending, keep bool) {
+// beyondWatermarkLocked collects the associations attached in records beyond
+// the watermark, which replay does not attach by watermark sweep.
+func (s *Spool) beyondWatermarkLocked(p *Pending) []Position {
+	var beyond []Position
 	for _, ref := range p.refs {
 		if ref.rec.seq > s.wm {
-			s.appendLocked(&frame{kind: frameLate, seq: ref.rec.seq, idx: uint32(ref.idx), keep: keep})
+			beyond = append(beyond, Position{Seq: ref.rec.seq, Index: uint32(ref.idx)})
 		}
 	}
+	return beyond
 }
 
 // Begin marks r as the record whose fragments the processor is handling.
@@ -1096,6 +1098,7 @@ func (s *Spool) releaseLocked(r *Record) {
 		return
 	}
 	r.done = true
+	r.delivery = nil
 	delete(s.records, r.seq)
 	s.stats.Committed++
 	r.seg.refs--

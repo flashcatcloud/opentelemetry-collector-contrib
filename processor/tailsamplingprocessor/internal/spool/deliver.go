@@ -299,6 +299,13 @@ func isMultiError(err error) bool {
 	return false
 }
 
+type deliveryRetryState struct {
+	retryStart    time.Time
+	retryDeadline time.Time
+	partialKeys   map[spanKey]struct{}
+	partialCount  int
+}
+
 // deliver reads the record, keeps the spans of kept traces and hands them to
 // the next consumer, retrying until it succeeds or the spool stops. It
 // reports whether the record was delivered, or the error that prevented
@@ -307,15 +314,40 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 	if s.stopCtx.Err() != nil {
 		return false, nil
 	}
+	var partialKeys map[spanKey]struct{}
+	var partialCount int
+	var retryStart time.Time
+	var retryDeadline time.Time
+	if r.delivery != nil {
+		retryStart = r.delivery.retryStart
+		retryDeadline = r.delivery.retryDeadline
+		partialKeys = r.delivery.partialKeys
+		partialCount = r.delivery.partialCount
+	} else if s.cfg.MaxDeliveryRetryDuration > 0 {
+		// Start the delivery deadline before the first ConsumeTraces call so a
+		// downstream consumer that blocks on call 1 cannot wedge the worker.
+		retryStart = time.Now()
+		retryDeadline = retryStart.Add(s.cfg.MaxDeliveryRetryDuration)
+	}
+	if !retryDeadline.IsZero() && !time.Now().Before(retryDeadline) {
+		r.delivery = nil
+		s.mu.Lock()
+		s.stats.DeliveryFailures++
+		s.mu.Unlock()
+		s.logger.Error("Tail spool delivery retry duration exceeded, dropping record",
+			zap.Uint64("seq", r.seq),
+			zap.Duration("elapsed", time.Since(retryStart)),
+			zap.Duration("max_delivery_retry_duration", s.cfg.MaxDeliveryRetryDuration))
+		return true, nil
+	}
 	td, err := s.readRecord(r)
 	if err != nil {
 		return false, err
 	}
 	spans := filterKept(td, keep)
-	var partialKeys map[spanKey]struct{}
-	var partialCount int
-	var retryStart time.Time
-	var retryDeadline time.Time
+	if partialKeys != nil && countMatchingSpans(td, partialKeys) == partialCount {
+		spans = filterSpansByKeys(td, partialKeys)
+	}
 	backoff := 50 * time.Millisecond
 	for {
 		callCtx := s.stopCtx
@@ -328,6 +360,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			cancel()
 		}
 		if err == nil {
+			r.delivery = nil
 			s.mu.Lock()
 			s.stats.Delivered++
 			s.stats.DeliveredSpans += uint64(spans)
@@ -338,6 +371,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 			return false, nil
 		}
 		if allPermanent(err) {
+			r.delivery = nil
 			s.mu.Lock()
 			s.stats.DeliveryFailures++
 			s.mu.Unlock()
@@ -345,27 +379,24 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 				zap.Uint64("seq", r.seq), zap.Int("spans", spans), zap.Error(err))
 			return true, nil
 		}
-		if s.cfg.MaxDeliveryRetryDuration > 0 {
-			if retryStart.IsZero() {
-				retryStart = time.Now()
-				retryDeadline = retryStart.Add(s.cfg.MaxDeliveryRetryDuration)
-			} else if !time.Now().Before(retryDeadline) {
-				s.mu.Lock()
-				s.stats.DeliveryFailures++
-				s.mu.Unlock()
-				s.logger.Error("Tail spool delivery retry duration exceeded, dropping record",
-					zap.Uint64("seq", r.seq),
-					zap.Int("spans", spans),
-					zap.Duration("elapsed", time.Since(retryStart)),
-					zap.Duration("max_delivery_retry_duration", s.cfg.MaxDeliveryRetryDuration),
-					zap.Error(err))
-				return true, nil
-			}
+		if !retryDeadline.IsZero() && !time.Now().Before(retryDeadline) {
+			r.delivery = nil
+			s.mu.Lock()
+			s.stats.DeliveryFailures++
+			s.mu.Unlock()
+			s.logger.Error("Tail spool delivery retry duration exceeded, dropping record",
+				zap.Uint64("seq", r.seq),
+				zap.Int("spans", spans),
+				zap.Duration("elapsed", time.Since(retryStart)),
+				zap.Duration("max_delivery_retry_duration", s.cfg.MaxDeliveryRetryDuration),
+				zap.Error(err))
+			return true, nil
 		}
 		if !isMultiError(err) {
 			if partial, ok := errors.AsType[consumererror.Traces](err); ok {
 				remaining := partial.Data()
 				if remaining.SpanCount() == 0 {
+					r.delivery = nil
 					s.mu.Lock()
 					s.stats.Delivered++
 					s.stats.DeliveredSpans += uint64(spans)
@@ -412,6 +443,7 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		if !retryDeadline.IsZero() {
 			rem := time.Until(retryDeadline)
 			if rem <= 0 {
+				r.delivery = nil
 				s.mu.Lock()
 				s.stats.DeliveryFailures++
 				s.mu.Unlock()
@@ -432,6 +464,15 @@ func (s *Spool) deliver(r *Record, keep map[Assoc]struct{}) (bool, error) {
 		// Always reconstruct from the pristine stored bytes so downstream
 		// processors (e.g. attributes hash/transform) are never applied twice.
 		if td, err = s.readRecord(r); err != nil {
+			// Preserve retry deadline and partial-failure span subset across
+			// read retries so a transient I/O error neither resets the budget
+			// nor redelivers spans that already succeeded.
+			r.delivery = &deliveryRetryState{
+				retryStart:    retryStart,
+				retryDeadline: retryDeadline,
+				partialKeys:   partialKeys,
+				partialCount:  partialCount,
+			}
 			return false, err
 		}
 		spans = filterKept(td, keep)

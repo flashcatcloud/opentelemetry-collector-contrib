@@ -48,10 +48,10 @@ type SpoolConfig struct {
 	// back is read again, with a growing delay, before its spans are
 	// dropped. Zero drops them at the first failure.
 	ReadRetries int `mapstructure:"read_retries"`
-	// MaxDeliveryRetryDuration bounds how long a single ready record retries
-	// transient downstream delivery errors before it is dropped and committed
-	// so poison-pill batches cannot permanently wedge delivery workers.
-	// Defaults to 10m.
+	// MaxDeliveryRetryDuration bounds how long a single ready record may spend
+	// attempting and retrying transient downstream delivery errors before it is
+	// dropped and committed so poison-pill or wedged batches cannot permanently
+	// block delivery workers. Defaults to 10m.
 	MaxDeliveryRetryDuration time.Duration `mapstructure:"max_delivery_retry_duration"`
 }
 
@@ -126,10 +126,10 @@ func (cfg *Config) validateSpool() error {
 	if telemetry.IsRecordPolicyEnabled() || telemetry.IsUseTracestateEnabled() {
 		return errors.New("spool does not support the recordpolicy and usetracestate feature gates")
 	}
+	if cfg.NumTraces == 0 {
+		return errors.New("spool requires num_traces greater than 0")
+	}
 	if cfg.BlockOnOverflow {
-		if cfg.NumTraces == 0 {
-			return errors.New("spool with block_on_overflow requires num_traces greater than 0")
-		}
 		// A decided trace only leaves memory once its decision is cached, so
 		// a disabled cache would make waiting for space block forever.
 		if cfg.DecisionCache.SampledCacheSize <= 0 {

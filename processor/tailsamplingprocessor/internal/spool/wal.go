@@ -66,6 +66,7 @@ type frame struct {
 	id        pcommon.TraceID
 	idx       uint32
 	assocs    []Assoc
+	beyond    []Position
 	keep      bool
 }
 
@@ -86,9 +87,19 @@ func (f *frame) encode(b []byte) []byte {
 			b = append(b, a.ID[:]...)
 			b = binary.LittleEndian.AppendUint32(b, a.Resource)
 		}
-	case frameKeep, frameDrop, frameEvict:
+	case frameKeep, frameDrop:
 		b = binary.LittleEndian.AppendUint64(b, f.seq)
 		b = append(b, f.id[:]...)
+	case frameEvict:
+		b = binary.LittleEndian.AppendUint64(b, f.seq)
+		b = append(b, f.id[:]...)
+		if len(f.beyond) > 0 {
+			b = binary.LittleEndian.AppendUint32(b, uint32(len(f.beyond)))
+			for _, pos := range f.beyond {
+				b = binary.LittleEndian.AppendUint64(b, pos.Seq)
+				b = binary.LittleEndian.AppendUint32(b, pos.Index)
+			}
+		}
 	case frameAttached:
 		b = binary.LittleEndian.AppendUint64(b, f.seq)
 		b = binary.LittleEndian.AppendUint32(b, f.idx)
@@ -105,7 +116,21 @@ func (f *frame) encode(b []byte) []byte {
 	if f.kind == frameKeep || f.kind == frameDrop || f.kind == frameMemo {
 		b = binary.LittleEndian.AppendUint64(b, f.enter.Seq)
 		b = binary.LittleEndian.AppendUint32(b, f.enter.Index)
-		if f.displaced != nil {
+		if len(f.beyond) > 0 && f.kind != frameMemo {
+			var flags byte = 2
+			if f.displaced != nil {
+				flags |= 1
+			}
+			b = append(b, flags)
+			if f.displaced != nil {
+				b = append(b, f.displaced[:]...)
+			}
+			b = binary.LittleEndian.AppendUint32(b, uint32(len(f.beyond)))
+			for _, pos := range f.beyond {
+				b = binary.LittleEndian.AppendUint64(b, pos.Seq)
+				b = binary.LittleEndian.AppendUint32(b, pos.Index)
+			}
+		} else if f.displaced != nil {
 			b = append(b, f.displaced[:]...)
 		}
 	}
@@ -150,9 +175,22 @@ func decodeVersion(p []byte, version uint32) (frame, error) {
 		for i := range f.assocs {
 			f.assocs[i] = Assoc{ID: r.id(), Resource: r.u32()}
 		}
-	case frameKeep, frameDrop, frameEvict:
+	case frameKeep, frameDrop:
 		f.seq = r.u64()
 		f.id = r.id()
+	case frameEvict:
+		f.seq = r.u64()
+		f.id = r.id()
+		if version >= 3 && len(r.b) > 0 {
+			n := r.u32()
+			if r.ok() && (n == 0 || int64(len(r.b)) != int64(n)*12) {
+				return f, errCorrupt
+			}
+			f.beyond = make([]Position, int(n))
+			for i := range f.beyond {
+				f.beyond[i] = Position{Seq: r.u64(), Index: r.u32()}
+			}
+		}
 	case frameAttached:
 		if version < 3 {
 			return f, errCorrupt
@@ -176,9 +214,30 @@ func decodeVersion(p []byte, version uint32) (frame, error) {
 	}
 	if version >= 3 && (f.kind == frameKeep || f.kind == frameDrop || f.kind == frameMemo) {
 		f.enter = Position{Seq: r.u64(), Index: r.u32()}
-		if f.kind != frameMemo && len(r.b) == 16 {
-			id := r.id()
-			f.displaced = &id
+		if f.kind != frameMemo {
+			switch len(r.b) {
+			case 0:
+			case 16:
+				id := r.id()
+				f.displaced = &id
+			default:
+				flags := r.u8()
+				if flags&^byte(3) != 0 || flags&2 == 0 {
+					return f, errCorrupt
+				}
+				if flags&1 != 0 {
+					id := r.id()
+					f.displaced = &id
+				}
+				n := r.u32()
+				if r.ok() && (n == 0 || int64(len(r.b)) != int64(n)*12) {
+					return f, errCorrupt
+				}
+				f.beyond = make([]Position, int(n))
+				for i := range f.beyond {
+					f.beyond[i] = Position{Seq: r.u64(), Index: r.u32()}
+				}
+			}
 		}
 	}
 	if !r.ok() || len(r.b) != 0 {
