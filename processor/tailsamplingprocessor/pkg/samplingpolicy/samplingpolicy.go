@@ -20,6 +20,10 @@ type TraceData struct {
 	SizeBytes uint64
 	// ReceivedBatches stores all the batches received for the trace.
 	ReceivedBatches ptrace.Traces
+	// IngestSummary holds an opaque ingest-time policy evaluation summary
+	// managed by internal/sampling when spans are stored in an external
+	// tail_storage extension. External policy extensions should ignore it.
+	IngestSummary any
 }
 
 // Decision gives the status of sampling decision.
@@ -120,6 +124,15 @@ func AsThresholdEvaluator(e Evaluator) ThresholdEvaluator {
 		return te
 	}
 	return &decisionAdapter{Evaluator: e}
+}
+
+// UnwrapThresholdEvaluator returns the Evaluator wrapped by
+// AsThresholdEvaluator, or e itself when it was not wrapped.
+func UnwrapThresholdEvaluator(e ThresholdEvaluator) Evaluator {
+	if a, ok := e.(*decisionAdapter); ok {
+		return a.Evaluator
+	}
+	return e
 }
 
 // decisionAdapter wraps a plain Evaluator so it satisfies

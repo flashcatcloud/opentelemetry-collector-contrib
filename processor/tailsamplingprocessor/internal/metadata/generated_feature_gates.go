@@ -6,6 +6,14 @@ import (
 	"go.opentelemetry.io/collector/featuregate"
 )
 
+var ProcessorTailSamplingTailstorageingestevalFeatureGate = featuregate.GlobalRegistry().MustRegister(
+	"processor.tail_sampling.tailstorageingesteval",
+	featuregate.StageAlpha,
+	featuregate.WithRegisterDescription("When enabled, evaluates compatible span-reading leaf policies at ingest time when an external tail_storage extension is used in trace-complete mode, so dropped traces skip storage readback and only sampled traces are fetched via Take/TakeMany."),
+	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/52890"),
+	featuregate.WithRegisterFromVersion("v0.167.0"),
+)
+
 var ProcessorTailsamplingprocessorMetricstatcountbytessampledFeatureGate = featuregate.GlobalRegistry().MustRegister(
 	"processor.tailsamplingprocessor.metricstatcountbytessampled",
 	featuregate.StageAlpha,

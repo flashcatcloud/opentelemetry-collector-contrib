@@ -80,6 +80,7 @@ type tailSamplingSpanProcessor struct {
 	deleteTraceQueue   *list.List
 	nextConsumer       consumer.Traces
 	policies           []*policy
+	policySummarizer   *sampling.PolicySummarizer
 	idToTrace          map[pcommon.TraceID]*TraceData
 	tailStorage        tailstorageextension.TailStorage
 	tickerFrequency    time.Duration
@@ -204,6 +205,7 @@ func (tsp *tailSamplingSpanProcessor) Start(_ context.Context, host component.Ho
 	if tsp.policies == nil {
 		tsp.policies = policies
 	}
+	tsp.initPolicySummarizer()
 
 	if tsp.decisionBatcher == nil {
 		// this will start a goroutine in the background, so we run it only if everything went
@@ -553,8 +555,7 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 		// before the incoming traces are evaluated against them.
 		select {
 		case cmd := <-tsp.newPolicyChan:
-			tsp.policies = cmd.policies
-			tsp.logger.Debug("New policies loaded", zap.Int("policies.len", len(tsp.policies)))
+			tsp.applyNewPolicies(cmd.policies)
 		default:
 		}
 		select {
@@ -578,8 +579,7 @@ func (tsp *tailSamplingSpanProcessor) iter(tickChan <-chan time.Time, workChan <
 			tsp.processTrace(trace.id, trace.rss, trace.spanCount, trace.hasRoot)
 		}
 	case cmd := <-tsp.newPolicyChan:
-		tsp.policies = cmd.policies
-		tsp.logger.Debug("New policies loaded", zap.Int("policies.len", len(tsp.policies)))
+		tsp.applyNewPolicies(cmd.policies)
 	case maxTraceSize := <-tsp.newTraceSizeChan:
 		tsp.maxTraceSizeBytes = maxTraceSize
 		tsp.logger.Debug("New maximum trace size loaded", zap.Uint64("size", maxTraceSize))
@@ -706,6 +706,68 @@ func (tsp *tailSamplingSpanProcessor) runBatchPolicies(ctx context.Context, cand
 	}
 }
 
+// initPolicySummarizer rewrites span-reading leaf policies to accumulate
+// ingest-time summaries when an external tail_storage extension is used in
+// trace-complete mode. When enabled, decisions are evaluated from the
+// in-memory PolicySummary so dropped traces never read spans back from
+// storage, and only sampled traces are fetched via Take/TakeMany.
+// If any policy cannot be summarized, it falls back transparently to the
+// full-readback path.
+func (tsp *tailSamplingSpanProcessor) initPolicySummarizer() {
+	tsp.policySummarizer = nil
+	if !telemetry.IsTailStorageIngestEvalEnabled() ||
+		tsp.cfg.TailStorageID == nil ||
+		tsp.cfg.SamplingStrategy != samplingStrategyTraceComplete ||
+		tsp.useTracestate ||
+		len(tsp.nonSampledHooks) > 0 {
+		return
+	}
+	if pr, ok := tsp.tailStorage.(tailstorageextension.PartialReadTailStorage); ok && pr.MayReturnPartial() {
+		tsp.logger.Debug("Policy summarization disabled for tail storage configured to return partial traces on read error")
+		return
+	}
+	summarizer := &sampling.PolicySummarizer{}
+	rewritten := make([]samplingpolicy.ThresholdEvaluator, len(tsp.policies))
+	for i, p := range tsp.policies {
+		unwrapped := samplingpolicy.UnwrapThresholdEvaluator(p.evaluator)
+		if sampling.UsesSamplingQuota(unwrapped) {
+			tsp.logger.Debug("Policy summarization disabled for tail storage with quota-based policy; falling back to full readback",
+				zap.String("policy", p.name))
+			return
+		}
+		ev, err := sampling.Summarize(unwrapped, summarizer)
+		if err != nil {
+			tsp.logger.Debug("Policy summarization disabled for tail storage; falling back to full readback",
+				zap.String("policy", p.name), zap.Error(err))
+			return
+		}
+		rewritten[i] = samplingpolicy.AsThresholdEvaluator(ev)
+	}
+	for i, ev := range rewritten {
+		tsp.policies[i].evaluator = ev
+	}
+	tsp.policySummarizer = summarizer
+}
+
+func (tsp *tailSamplingSpanProcessor) applyNewPolicies(policies []*policy) {
+	tsp.policies = policies
+	for _, td := range tsp.idToTrace {
+		td.IngestSummary = nil
+	}
+	tsp.initPolicySummarizer()
+	tsp.logger.Debug("New policies loaded", zap.Int("policies.len", len(tsp.policies)))
+}
+
+// deleteFromTailStorage removes stored spans for a summarized trace that was
+// not sampled if releaseNotSampledTrace did not already evict it via dropTrace.
+func (tsp *tailSamplingSpanProcessor) deleteFromTailStorage(id pcommon.TraceID) {
+	if _, stillTracked := tsp.idToTrace[id]; stillTracked {
+		if err := tsp.tailStorage.Delete(id); err != nil {
+			tsp.logger.Error("Failed to delete trace from tail storage", zap.Error(err))
+		}
+	}
+}
+
 // takeAll takes the spans of every trace ID from tail storage, in one call
 // when the storage implements BatchTailStorage and one Take per ID otherwise.
 func (tsp *tailSamplingSpanProcessor) takeAll(ids []pcommon.TraceID) ([]ptrace.Traces, []error) {
@@ -780,34 +842,55 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		pending = append(pending, pendingTake{id: id, trace: trace})
 	}
 
-	ids := make([]pcommon.TraceID, len(pending))
-	for i, p := range pending {
-		ids[i] = p.id
+	needTake := make([]pendingTake, 0, len(pending))
+	for _, p := range pending {
+		if p.trace.IngestSummary != nil {
+			candidates = append(candidates, tickCandidate{
+				id:    p.id,
+				trace: p.trace,
+				data: &samplingpolicy.TraceData{
+					SpanCount:       p.trace.SpanCount,
+					SizeBytes:       p.trace.SizeBytes,
+					ReceivedBatches: ptrace.NewTraces(),
+					IngestSummary:   p.trace.IngestSummary,
+				},
+			})
+			continue
+		}
+		needTake = append(needTake, p)
 	}
-	allSpans, takeErrs := tsp.takeAll(ids)
-	for i, p := range pending {
-		if err := takeErrs[i]; err != nil {
-			tsp.logger.Error("Failed to retrieve trace from tail storage", zap.Error(err))
-			// Take failures are terminal for this trace: storage may already have
-			// deleted or otherwise invalidated the spilled batches. Keep going
-			// without eviction would leave idToTrace / deleteTraceQueue stranded.
-			tsp.dropTrace(p.id, time.Now())
-			continue
-		}
-		if allSpans[i].ResourceSpans().Len() == 0 {
-			metrics.idNotFoundOnMapCount++
-			continue
-		}
 
-		candidates = append(candidates, tickCandidate{
-			id:    p.id,
-			trace: p.trace,
-			data: &samplingpolicy.TraceData{
-				SpanCount:       p.trace.SpanCount,
-				SizeBytes:       p.trace.SizeBytes,
-				ReceivedBatches: allSpans[i],
-			},
-		})
+	if len(needTake) > 0 {
+		ids := make([]pcommon.TraceID, len(needTake))
+		for i, p := range needTake {
+			ids[i] = p.id
+		}
+		allSpans, takeErrs := tsp.takeAll(ids)
+		for i, p := range needTake {
+			if err := takeErrs[i]; err != nil {
+				tsp.logger.Error("Failed to retrieve trace from tail storage", zap.Error(err))
+				// Take failures are terminal for this trace: storage may already have
+				// deleted or otherwise invalidated the spilled batches. Keep going
+				// without eviction would leave idToTrace / deleteTraceQueue stranded.
+				tsp.dropTrace(p.id, time.Now())
+				continue
+			}
+			if allSpans[i].ResourceSpans().Len() == 0 {
+				metrics.idNotFoundOnMapCount++
+				tsp.dropTrace(p.id, time.Now())
+				continue
+			}
+
+			candidates = append(candidates, tickCandidate{
+				id:    p.id,
+				trace: p.trace,
+				data: &samplingpolicy.TraceData{
+					SpanCount:       p.trace.SpanCount,
+					SizeBytes:       p.trace.SizeBytes,
+					ReceivedBatches: allSpans[i],
+				},
+			})
+		}
 	}
 
 	numDropPolicies := 0
@@ -833,7 +916,11 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		c.trace.ReceivedBatches = c.data.ReceivedBatches
 		c.trace.FinalDecision = samplingpolicy.Dropped
 		c.trace.PolicyName = p.name
+		c.trace.IngestSummary = nil
 		tsp.releaseNotSampledTrace(c.id, c.trace)
+		if c.data.IngestSummary != nil {
+			tsp.deleteFromTailStorage(c.id)
+		}
 		c.trace.ReceivedBatches = ptrace.NewTraces()
 	}
 
@@ -841,25 +928,84 @@ func (tsp *tailSamplingSpanProcessor) samplingPolicyOnTick() bool {
 		tsp.runBatchPolicies(ctx, notDropped)
 	}
 
+	type deferredSampledCandidate struct {
+		tickCandidate
+		policyName string
+		threshold  pkgsampling.Threshold
+	}
+	deferredSampled := make([]deferredSampledCandidate, 0)
 	for _, c := range notDropped {
 		c.trace.decisionTime = time.Now()
 		decision, policyName, threshold := tsp.makeDecision(ctx, numDropPolicies, c.id, c.data, metrics)
+		c.trace.IngestSummary = nil
+
+		if decision == samplingpolicy.Sampled {
+			if c.data.IngestSummary != nil {
+				// Defer committing FinalDecision and global sampled count until
+				// storage readback succeeds with non-empty spans so a readback
+				// failure or empty payload cannot leak dirty Sampled state or
+				// misreport sampled counts.
+				deferredSampled = append(deferredSampled, deferredSampledCandidate{
+					tickCandidate: c,
+					policyName:    policyName,
+					threshold:     threshold,
+				})
+				continue
+			}
+			globalTracesSampledByDecision[decision]++
+			// Keep release paths working with tail storage by attaching the
+			// retrieved batches back to trace state for this decision.
+			c.trace.ReceivedBatches = c.data.ReceivedBatches
+			c.trace.FinalDecision = decision
+			c.trace.FinalThreshold = threshold
+			c.trace.PolicyName = policyName
+			tsp.releaseSampledTrace(ctx, c.id, c.trace)
+			c.trace.ReceivedBatches = ptrace.NewTraces()
+			continue
+		}
+
 		globalTracesSampledByDecision[decision]++
-		// Keep release paths working with tail storage by attaching the
-		// retrieved batches back to trace state for this decision.
 		c.trace.ReceivedBatches = c.data.ReceivedBatches
 		c.trace.FinalDecision = decision
 		c.trace.FinalThreshold = threshold
 		c.trace.PolicyName = policyName
-
-		if decision == samplingpolicy.Sampled {
-			tsp.releaseSampledTrace(ctx, c.id, c.trace)
-		} else {
-			tsp.releaseNotSampledTrace(c.id, c.trace)
+		tsp.releaseNotSampledTrace(c.id, c.trace)
+		if c.data.IngestSummary != nil {
+			tsp.deleteFromTailStorage(c.id)
 		}
-
-		// Sampled or not, remove the batches
 		c.trace.ReceivedBatches = ptrace.NewTraces()
+	}
+
+	if len(deferredSampled) > 0 {
+		sampledIDs := make([]pcommon.TraceID, len(deferredSampled))
+		for i, c := range deferredSampled {
+			sampledIDs[i] = c.id
+		}
+		sampledSpans, takeErrs := tsp.takeAll(sampledIDs)
+		for i, c := range deferredSampled {
+			if err := takeErrs[i]; err != nil {
+				tsp.logger.Error("Failed to retrieve trace from tail storage", zap.Error(err))
+				metrics.decisionSampled--
+				tsp.dropTrace(c.id, time.Now())
+				continue
+			}
+			if sampledSpans[i].ResourceSpans().Len() == 0 {
+				metrics.decisionSampled--
+				metrics.idNotFoundOnMapCount++
+				tsp.dropTrace(c.id, time.Now())
+				continue
+			}
+			globalTracesSampledByDecision[samplingpolicy.Sampled]++
+			c.trace.FinalDecision = samplingpolicy.Sampled
+			c.trace.FinalThreshold = c.threshold
+			c.trace.PolicyName = c.policyName
+			c.trace.ReceivedBatches = sampledSpans[i]
+			if tsp.recordPolicy && c.trace.PolicyName != "" {
+				sampling.SetAttrOnScopeSpans(c.trace.ReceivedBatches, "tailsampling.policy", c.trace.PolicyName)
+			}
+			tsp.releaseSampledTrace(ctx, c.id, c.trace)
+			c.trace.ReceivedBatches = ptrace.NewTraces()
+		}
 	}
 
 	tsp.telemetry.ProcessorTailSamplingSamplingDecisionTimerLatency.Record(tsp.ctx, time.Since(startTime).Milliseconds())
@@ -1199,11 +1345,16 @@ func (tsp *tailSamplingSpanProcessor) processTrace(id pcommon.TraceID, rss ptrac
 
 	actualData, ok := tsp.idToTrace[id]
 	if !ok {
+		var summary any
+		if tsp.policySummarizer != nil {
+			summary = tsp.policySummarizer.NewTrace()
+		}
 		actualData = &TraceData{
 			arrivalTime: currTime,
 			TraceData: samplingpolicy.TraceData{
 				SpanCount:       spanCount,
 				ReceivedBatches: ptrace.NewTraces(),
+				IngestSummary:   summary,
 			},
 		}
 
@@ -1239,9 +1390,11 @@ func (tsp *tailSamplingSpanProcessor) processTrace(id pcommon.TraceID, rss ptrac
 		actualData.SizeBytes > tsp.maxTraceSizeBytes {
 		tsp.telemetry.ProcessorTailSamplingTracesDroppedTooLarge.Add(tsp.ctx, 1)
 		actualData.FinalDecision = samplingpolicy.NotSampled
+		actualData.IngestSummary = nil
 		// Since we are not in a normal decision flow when dropping large traces, also be sure to remove it from the batcher.
 		tsp.decisionBatcher.RemoveFromBatch(id, actualData.batchID)
 		tsp.releaseNotSampledTrace(id, actualData)
+		tsp.deleteFromTailStorage(id)
 		return
 	}
 
@@ -1296,7 +1449,16 @@ func (tsp *tailSamplingSpanProcessor) processTrace(id pcommon.TraceID, rss ptrac
 		// existing trace.
 		traceTd := ptrace.NewTraces()
 		appendToTraces(traceTd, rss)
+		if tsp.policySummarizer != nil {
+			if ts, ok := actualData.IngestSummary.(*sampling.TraceSummary); ok && ts != nil {
+				tsp.policySummarizer.Add(tsp.ctx, id, ts, traceTd)
+			}
+		}
 		if err := tsp.tailStorage.Append(id, traceTd); err != nil {
+			// Invalidate the ingest-time summary so this trace falls back to
+			// full readback from tail storage, matching non-summarized
+			// behavior when a fragment failed to persist (e.g. storage limit).
+			actualData.IngestSummary = nil
 			tsp.logger.Error("Failed to append trace to tail storage", zap.Error(err))
 		}
 		return

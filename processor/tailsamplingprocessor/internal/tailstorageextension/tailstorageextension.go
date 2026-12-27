@@ -50,3 +50,13 @@ type BatchTailStorage interface {
 	// trace could not be read.
 	TakeMany(traceIDs []pcommon.TraceID) ([]ptrace.Traces, []error)
 }
+
+// PartialReadTailStorage is an optional interface a TailStorage can implement
+// to indicate that Take/TakeMany may return a partial subset of previously
+// appended spans on read errors (for example Pebble's on_read_error:
+// return_partial). When MayReturnPartial returns true, the processor evaluates
+// policies on the retrieved spans instead of an ingest-time PolicySummary.
+type PartialReadTailStorage interface {
+	TailStorage
+	MayReturnPartial() bool
+}

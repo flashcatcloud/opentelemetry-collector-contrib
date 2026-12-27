@@ -85,6 +85,12 @@ func (e *pebbleTailStorageExtension) Append(traceID pcommon.TraceID, td ptrace.T
 	return err
 }
 
+// MayReturnPartial reports whether the extension is configured to return
+// partial traces on read errors (on_read_error: return_partial).
+func (e *pebbleTailStorageExtension) MayReturnPartial() bool {
+	return e.cfg != nil && e.cfg.OnReadError == ReadErrorPolicyReturnPartial
+}
+
 func (e *pebbleTailStorageExtension) Take(traceID pcommon.TraceID) (ptrace.Traces, error) {
 	td, err := e.storage.Take(traceID)
 	e.recordOperation(operationTake, err)
