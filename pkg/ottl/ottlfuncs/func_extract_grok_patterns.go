@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/elastic/go-grok"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -82,20 +83,31 @@ func extractGrokPatterns[K any](target, pattern ottl.StringGetter[K], nco ottl.O
 		return nil, errors.New("at least 1 named capture group must be supplied in the given regex")
 	}
 
+	var mu sync.Mutex
 	return func(ctx context.Context, tCtx K) (any, error) {
 		if !compiled {
 			patternVal, err := pattern.Get(ctx, tCtx)
 			if err != nil {
 				return nil, err
 			}
+			val, err := target.Get(ctx, tCtx)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
 			err = g.Compile(patternVal, namedCapturesOnly)
 			if err != nil {
 				return nil, fmt.Errorf(invalidRegexErrMsg, "ExtractGrokPatterns", patternVal, err)
 			}
-		}
-
-		if namedCapturesOnly && !g.HasCaptureGroups() {
-			return nil, errors.New("at least 1 named capture group must be supplied in the given regex")
+			if namedCapturesOnly && !g.HasCaptureGroups() {
+				return nil, errors.New("at least 1 named capture group must be supplied in the given regex")
+			}
+			matches, err := g.ParseTypedString(val)
+			if err != nil {
+				return nil, err
+			}
+			return grokMatchesToMap(matches), nil
 		}
 
 		val, err := target.Get(ctx, tCtx)
@@ -108,21 +120,26 @@ func extractGrokPatterns[K any](target, pattern ottl.StringGetter[K], nco ottl.O
 			return nil, err
 		}
 
-		result := pcommon.NewMap()
-		result.EnsureCapacity(len(matches))
-		for k, v := range matches {
-			switch val := v.(type) {
-			case bool:
-				result.PutBool(k, val)
-			case float64:
-				result.PutDouble(k, val)
-			case int:
-				result.PutInt(k, int64(val))
-			case string:
-				result.PutStr(k, val)
-			}
-		}
-
-		return result, err
+		return grokMatchesToMap(matches), nil
 	}, nil
+}
+
+func grokMatchesToMap(matches map[string]any) pcommon.Map {
+	result := pcommon.NewMap()
+	result.EnsureCapacity(len(matches))
+	for k, v := range matches {
+		switch val := v.(type) {
+		case bool:
+			result.PutBool(k, val)
+		case float64:
+			result.PutDouble(k, val)
+		case int:
+			result.PutInt(k, int64(val))
+		case int64:
+			result.PutInt(k, val)
+		case string:
+			result.PutStr(k, val)
+		}
+	}
+	return result
 }

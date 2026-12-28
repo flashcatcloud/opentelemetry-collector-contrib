@@ -612,3 +612,41 @@ func Test_TimeFactory(t *testing.T) {
 		assert.ErrorContains(t, err, "TimeFactory args must be of type *timeArguments[K]")
 	})
 }
+
+func TestTimeArgumentsMayReadCurrentTime(t *testing.T) {
+	literal := func(s string) ottl.StringGetter[any] {
+		g, err := ottl.NewTestingLiteralGetter[any, string](true, &ottl.StandardStringGetter[any]{
+			Getter: func(context.Context, any) (any, error) { return s, nil },
+		})
+		require.NoError(t, err)
+		return g
+	}
+	dynamic := &ottl.StandardStringGetter[any]{
+		Getter: func(context.Context, any) (any, error) { return "2023-01-01", nil },
+	}
+
+	assert.False(t, (&timeArguments[any]{Time: literal("2023-01-01"), Format: "%Y-%m-%d"}).MayReadCurrentTime())
+	assert.True(t, (&timeArguments[any]{Time: literal("01-02 15:04:05"), Format: "%m-%d %H:%M:%S"}).MayReadCurrentTime())
+	assert.True(t, (&timeArguments[any]{Time: literal("0000-01-02"), Format: "%Y-%m-%d"}).MayReadCurrentTime())
+	assert.True(t, (&timeArguments[any]{Time: dynamic, Format: "%Y-%m-%d"}).MayReadCurrentTime())
+	assert.False(t, (&timeArguments[any]{
+		Time:     literal("2023-01-01 12:00:00"),
+		Format:   "%Y-%m-%d %H:%M:%S",
+		Location: ottl.NewTestingOptional("UTC"),
+	}).MayReadCurrentTime())
+	assert.True(t, (&timeArguments[any]{
+		Time:     literal("01-02 12:00:00"),
+		Format:   "%m-%d %H:%M:%S",
+		Location: ottl.NewTestingOptional("UTC"),
+	}).MayReadCurrentTime())
+	assert.False(t, (&timeArguments[any]{
+		Time:   literal("14 mars 2023"),
+		Format: "%d %B %Y",
+		Locale: ottl.NewTestingOptional("fr-FR"),
+	}).MayReadCurrentTime())
+	assert.True(t, (&timeArguments[any]{
+		Time:   literal("14 mars"),
+		Format: "%d %B",
+		Locale: ottl.NewTestingOptional("fr-FR"),
+	}).MayReadCurrentTime())
+}

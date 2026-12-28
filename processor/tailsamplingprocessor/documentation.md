@@ -175,6 +175,78 @@ Tracks the number of traces current on memory
 | ---- | ----------- | ---------- | --------- |
 | {traces} | Gauge | Int | Development |
 
+### otelcol_processor_tail_sampling_spool_delivery_failures
+
+Cumulative number of downstream delivery attempts that failed in the tail spool
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {failures} | Sum | Int | true | Development |
+
+### otelcol_processor_tail_sampling_spool_disk_bytes
+
+Current total on-disk segment bytes held by the tail spool
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| By | Gauge | Int | Development |
+
+### otelcol_processor_tail_sampling_spool_dropped_backlog
+
+Cumulative number of ready backlog records dropped to stay within max_disk_bytes
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {records} | Sum | Int | true | Development |
+
+### otelcol_processor_tail_sampling_spool_live_records
+
+Current number of live records tracked by the tail spool
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| {records} | Gauge | Int | Development |
+
+### otelcol_processor_tail_sampling_spool_ready_records
+
+Current number of kept records queued for downstream delivery in the tail spool
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| {records} | Gauge | Int | Development |
+
+### otelcol_processor_tail_sampling_spool_rejected_backpressure
+
+Cumulative number of incoming requests rejected due to tail spool backpressure limits
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {requests} | Sum | Int | true | Development |
+
+### otelcol_processor_tail_sampling_spool_released_unreadable
+
+Cumulative number of stored tail spool records released because they could not be read or decoded
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {records} | Sum | Int | true | Development |
+
+### otelcol_processor_tail_sampling_spool_restore_duration
+
+Duration (in milliseconds) of tail spool state restoration on startup
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| ms | Gauge | Int | Development |
+
+### otelcol_processor_tail_sampling_spool_unprocessed_records
+
+Current number of registered records waiting to be processed by the tail sampling loop
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| {records} | Gauge | Int | Development |
+
 ### otelcol_processor_tail_sampling_traces_dropped_too_large
 
 Count of traces that were dropped because they were too large
